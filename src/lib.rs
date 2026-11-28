@@ -440,8 +440,9 @@ pub enum Head<P> {
     /// borrow, then pop it on `true`.
     Gated(P),
     /// A later entry matches the fired hook while an earlier one is pending:
-    /// panic after the borrow is released.
-    Violation(String),
+    /// the expected and fired names, panicked from phase 2 after the borrow is
+    /// released.
+    Violation(&'static str, &'static str),
 }
 
 /// Sets the predicate-busy flag for the duration of the call and clears it on
@@ -1143,11 +1144,10 @@ macro_rules! define_sp {
                             }
                             // Phase 1: inspect the head under a short borrow.
                             // A gated head only clones its predicate out
-                            // here. An ordering violation formats its message
-                            // here (only `&'static str` and integers, like
-                            // `assert_fires`) and panics from phase 2, after
-                            // the release, so even a user panic hook never
-                            // sees the queue borrowed.
+                            // here. An ordering violation carries the two
+                            // names out and panics from phase 2, after the
+                            // release, so even a user panic hook never sees
+                            // the queue borrowed.
                             let head: $crate::Head<_> = {
                                 let seq = borrow_sequence(st);
                                 match seq.front() {
@@ -1169,12 +1169,10 @@ macro_rules! define_sp {
                                             // so an out-of-order fire is a
                                             // one-thread ordering violation —
                                             // panic, never park.
-                                            $crate::Head::Violation(format!(
-                                                "sync point ordering violation: \
-                                                 expected `{}` next but `{}` fired",
+                                            $crate::Head::Violation(
                                                 front.name(),
                                                 __sp_name(h),
-                                            ))
+                                            )
                                         } else {
                                             $crate::Head::Fallthrough
                                         }
@@ -1210,7 +1208,12 @@ macro_rules! define_sp {
                                         (true, None)
                                     }
                                 }
-                                $crate::Head::Violation(message) => panic!("{message}"),
+                                $crate::Head::Violation(expected, fired) => panic!(
+                                    "sync point ordering violation: \
+                                     expected `{}` next but `{}` fired",
+                                    expected,
+                                    fired,
+                                ),
                             };
                             match consumed {
                                 Some(SeqAction::$method(_, f)) => {
