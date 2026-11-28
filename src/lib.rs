@@ -550,8 +550,11 @@ pub fn predicate_reentry_panic(site: &'static std::panic::Location<'static>) -> 
 /// A `when` predicate is evaluated on every matching fire, before the step; it
 /// must be a pure check. Calling `sequence` or `verify` on the same guard from
 /// it panics with a `shadow-point:` diagnostic naming the guard's install
-/// site. The diagnostic covers only `sequence`/`verify`; `fires`, `every`,
-/// and fire-once registration from a predicate are not checked.
+/// site. Do not catch panics inside it: a panic hook runs before the unwind
+/// and may touch the queue, so a caught panic that then returns `true`
+/// resumes dispatch with the gated head no longer at the front. The
+/// diagnostic covers only `sequence`/`verify`; `fires`, `every`, and fire-once
+/// registration from a predicate are not checked.
 ///
 /// Every closure that dispatch calls runs on the caller's stack inside the
 /// instrumented function: `every`, fire-once, `when` predicates, and sequence
@@ -1181,8 +1184,10 @@ macro_rules! define_sp {
                             };
                             // Phase 2: evaluate a gated head outside the
                             // borrow. `PredicateBusy` makes a reentrant
-                            // `sequence`/`verify` a diagnosed panic; the queue
-                            // cannot change otherwise.
+                            // `sequence`/`verify` a diagnosed panic. The queue
+                            // is unchanged unless a panic hook replaced it
+                            // during an unwind — the pure-check contract
+                            // forbids catching that panic and continuing.
                             let (head_expects, consumed) = match head {
                                 $crate::Head::Fallthrough => (false, None),
                                 $crate::Head::Consume => (true, borrow_sequence(st).pop_front()),
