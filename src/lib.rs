@@ -500,8 +500,8 @@ impl Drop for ExecSink {
 /// it panics with a `shadow-point:` diagnostic naming the guard's install
 /// site. A blocking predicate parks the firing thread inside the instrumented
 /// function, like any dispatch closure, so a `Gate` wait there needs the same
-/// budget reasoning. Nothing else is enforced: `fires`, `every`, and
-/// registration from a predicate are allowed.
+/// budget reasoning. The diagnostic covers only `sequence`/`verify`; `fires`,
+/// `every`, and registration from a predicate are not checked.
 ///
 /// Every closure that dispatch calls runs on the caller's stack inside the
 /// instrumented function: `every`, fire-once, and sequence steps. A blocking
@@ -779,15 +779,11 @@ macro_rules! define_sp {
                     /// arguments, so a single-hook predicate need only
                     /// satisfy its own signature.
                     ///
-                    /// The predicate runs on every matching fire, before the
-                    /// step; it must be a pure check. Calling `sequence` or
-                    /// `verify` on the same guard from it panics with a
-                    /// `shadow-point:` diagnostic. A blocking predicate parks
-                    /// the firing thread inside the instrumented function, like
-                    /// any dispatch closure. Only those two calls are
-                    /// diagnosed; `fires`, `every`, and registration are not.
-                    /// The step closure runs after the predicate returns
-                    /// `true`.
+                    /// The predicate runs before the step on every matching
+                    /// fire and must be a pure check; the step closure runs
+                    /// after the predicate returns `true`. Reentry and blocking
+                    /// rules live in the `define_sp!` rustdoc
+                    /// (`Registration`).
                     pub fn when<P>(&mut self, pred: P) -> When<'_, T, P> {
                         When { seq: self, pred }
                     }
