@@ -501,7 +501,7 @@ impl Drop for ExecSink {
 /// site. A blocking predicate parks the firing thread inside the instrumented
 /// function, like any dispatch closure, so a `Gate` wait there needs the same
 /// budget reasoning. The diagnostic covers only `sequence`/`verify`; `fires`,
-/// `every`, and registration from a predicate are not checked.
+/// `every`, and fire-once registration from a predicate are not checked.
 ///
 /// Every closure that dispatch calls runs on the caller's stack inside the
 /// instrumented function: `every`, fire-once, and sequence steps. A blocking
@@ -976,6 +976,9 @@ macro_rules! define_sp {
                     /// A predicate-gated head entry: evaluate the predicate
                     /// outside the borrow, then pop it on `true`.
                     Gated(P),
+                    /// A later entry matches the fired hook while an earlier
+                    /// one is pending: panic after the borrow is released.
+                    Violation(String),
                 }
 
                 fn build_sequence<T: 'static>(
@@ -1039,23 +1042,26 @@ macro_rules! define_sp {
                         return;
                     }
                     let unwinding = std::thread::panicking();
-                    let seq = borrow_sequence(st);
-                    if !seq.is_empty() {
-                        let message = format!(
-                            "sync point sequence not fully consumed: \
-                             {} entr{} remaining [{}] (installed at {})",
-                            seq.len(),
-                            if seq.len() == 1 { "y" } else { "ies" },
-                            seq.iter()
-                                .map(|e| e.name())
-                                .collect::<Vec<_>>()
-                                .join(", "),
-                            st.0.__sp_installed_at,
-                        );
-                        drop(seq);
+                    let trail = {
+                        let seq = borrow_sequence(st);
+                        if seq.is_empty() {
+                            None
+                        } else {
+                            Some(format!(
+                                "sync point sequence not fully consumed: \
+                                 {} entr{} remaining [{}] (installed at {})",
+                                seq.len(),
+                                if seq.len() == 1 { "y" } else { "ies" },
+                                seq.iter()
+                                    .map(|e| e.name())
+                                    .collect::<Vec<_>>()
+                                    .join(", "),
+                                st.0.__sp_installed_at,
+                            ))
+                        }
+                    };
+                    if let Some(message) = trail {
                         report_mismatch(st, unwinding, &message, || panic!("{message}"));
-                    } else {
-                        drop(seq);
                     }
                     for (i, expected) in st.0.__sp_expected.iter().enumerate() {
                         let Some(expected) = expected.get() else { continue };
@@ -1125,18 +1131,18 @@ macro_rules! define_sp {
                             // Phase 1: inspect the head under a short borrow.
                             // A gated head only clones its predicate out
                             // here. An ordering violation formats its message
-                            // under the borrow but panics after the release,
-                            // so even a user panic hook never sees the queue
-                            // borrowed.
-                            let head: Result<Head<_>, String> = {
+                            // under the borrow but panics from phase 2, after
+                            // the release, so even a user panic hook never
+                            // sees the queue borrowed.
+                            let head: Head<_> = {
                                 let seq = borrow_sequence(st);
                                 match seq.front() {
-                                    None => Ok(Head::Fallthrough),
+                                    None => Head::Fallthrough,
                                     Some(front) if front.matches(h) => match front {
                                         SeqAction::$method(Some(pred), _) => {
-                                            Ok(Head::Gated(::std::rc::Rc::clone(pred)))
+                                            Head::Gated(::std::rc::Rc::clone(pred))
                                         }
-                                        SeqAction::$method(None, _) => Ok(Head::Consume),
+                                        SeqAction::$method(None, _) => Head::Consume,
                                         // front.matches(h) guarantees this variant.
                                         _ => unreachable!(
                                             "shadow-point: sequence head matched a \
@@ -1149,21 +1155,17 @@ macro_rules! define_sp {
                                             // so an out-of-order fire is a
                                             // one-thread ordering violation —
                                             // panic, never park.
-                                            Err(format!(
+                                            Head::Violation(format!(
                                                 "sync point ordering violation: \
                                                  expected `{}` next but `{}` fired",
                                                 front.name(),
                                                 __sp_name(h),
                                             ))
                                         } else {
-                                            Ok(Head::Fallthrough)
+                                            Head::Fallthrough
                                         }
                                     }
                                 }
-                            };
-                            let head = match head {
-                                Ok(head) => head,
-                                Err(message) => panic!("{message}"),
                             };
                             // Phase 2: evaluate a gated head outside the
                             // borrow. `PredicateBusy` makes a reentrant
@@ -1194,6 +1196,7 @@ macro_rules! define_sp {
                                         (true, None)
                                     }
                                 }
+                                Head::Violation(message) => panic!("{message}"),
                             };
                             match consumed {
                                 Some(SeqAction::$method(_, f)) => {
