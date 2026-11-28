@@ -1207,24 +1207,19 @@ macro_rules! define_sp {
                                         // queue. Compute the head identity under
                                         // the borrow, then diagnose after it is
                                         // released.
-                                        let popped = {
+                                        let consumed = {
                                             let mut seq = borrow_sequence(st);
-                                            let same_head = matches!(
+                                            if !matches!(
                                                 seq.front(),
                                                 Some(SeqAction::$method(Some(head_pred), _))
                                                     if ::std::rc::Rc::ptr_eq(head_pred, &pred)
-                                            );
-                                            if same_head {
-                                                Some(seq.pop_front())
-                                            } else {
-                                                None
+                                            ) {
+                                                drop(seq);
+                                                $crate::sequence_changed_panic(
+                                                    st.0.__sp_installed_at,
+                                                );
                                             }
-                                        };
-                                        let consumed = match popped {
-                                            Some(entry) => entry,
-                                            None => $crate::sequence_changed_panic(
-                                                st.0.__sp_installed_at,
-                                            ),
+                                            seq.pop_front()
                                         };
                                         (true, consumed)
                                     } else {
