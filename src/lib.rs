@@ -922,12 +922,14 @@ macro_rules! define_sp {
                 /// The single access point to the sequence queue.
                 ///
                 /// Every read and write goes through here. A predicate runs
-                /// outside the borrow; `__sp_predicate_busy` is the tripwire
-                /// for a reentrant `sequence`/`verify` from it, so the panic
-                /// names the install site and the rule instead of surfacing a
-                /// bare `BorrowMutError`. The plain `borrow_mut` is an
-                /// internal invariant: no user callback or destructor runs
-                /// while the queue is borrowed.
+                /// outside the borrow, so `borrow_mut` alone would let it
+                /// re-register the sequence mid-dispatch: the gated head in
+                /// flight would then pop a different entry. The busy flag is
+                /// what keeps the queue fixed while that head is in flight; it
+                /// also makes the panic name the install site and the rule
+                /// instead of surfacing a bare `BorrowMutError`. The plain
+                /// `borrow_mut` is an internal invariant: no user callback or
+                /// destructor runs while the queue is borrowed.
                 fn borrow_sequence<T: 'static>(
                     st: &State<T>,
                 ) -> ::std::cell::RefMut<
@@ -978,7 +980,7 @@ macro_rules! define_sp {
                     Gated(P),
                     /// A later entry matches the fired hook while an earlier
                     /// one is pending: panic after the borrow is released.
-                    Violation(String),
+                    Violation { expected: Hook, fired: Hook },
                 }
 
                 fn build_sequence<T: 'static>(
@@ -1130,10 +1132,10 @@ macro_rules! define_sp {
                             }
                             // Phase 1: inspect the head under a short borrow.
                             // A gated head only clones its predicate out
-                            // here. An ordering violation formats its message
-                            // under the borrow but panics from phase 2, after
-                            // the release, so even a user panic hook never
-                            // sees the queue borrowed.
+                            // here. An ordering violation carries the two
+                            // hooks out and panics from phase 2, after the
+                            // release, so even a user panic hook never sees
+                            // the queue borrowed.
                             let head: Head<_> = {
                                 let seq = borrow_sequence(st);
                                 match seq.front() {
@@ -1155,12 +1157,10 @@ macro_rules! define_sp {
                                             // so an out-of-order fire is a
                                             // one-thread ordering violation —
                                             // panic, never park.
-                                            Head::Violation(format!(
-                                                "sync point ordering violation: \
-                                                 expected `{}` next but `{}` fired",
-                                                front.name(),
-                                                __sp_name(h),
-                                            ))
+                                            Head::Violation {
+                                                expected: front.hook(),
+                                                fired: h,
+                                            }
                                         } else {
                                             Head::Fallthrough
                                         }
@@ -1196,7 +1196,12 @@ macro_rules! define_sp {
                                         (true, None)
                                     }
                                 }
-                                Head::Violation(message) => panic!("{message}"),
+                                Head::Violation { expected, fired } => panic!(
+                                    "sync point ordering violation: \
+                                     expected `{}` next but `{}` fired",
+                                    __sp_name(expected),
+                                    __sp_name(fired),
+                                ),
                             };
                             match consumed {
                                 Some(SeqAction::$method(_, f)) => {
