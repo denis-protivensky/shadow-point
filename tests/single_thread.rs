@@ -187,6 +187,8 @@ mod hook_probe {
         static IN_HOOK: Cell<bool> = Cell::new(false);
         static REENTERED: Cell<bool> = Cell::new(false);
         static FAILED: Cell<bool> = Cell::new(false);
+        static REPLACED: Cell<bool> = Cell::new(false);
+        static WRONG_STEP: Cell<usize> = Cell::new(0);
     }
 
     pub fn put(g: single::single_sp::Guard<()>) {
@@ -207,6 +209,10 @@ mod hook_probe {
         FAILED.with(|flag| flag.get())
     }
 
+    pub fn wrong_steps() -> usize {
+        WRONG_STEP.with(|count| count.get())
+    }
+
     /// Installs the hook. On the panic thread it replaces the guard's
     /// sequence and records the outcome; a recursion guard keeps a nested
     /// panic (the regression this probe detects) from re-running it.
@@ -221,6 +227,40 @@ mod hook_probe {
                 if let Some(g) = slot.as_ref() {
                     let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                         g.sequence(|_| {});
+                    }));
+                    REENTERED.with(|flag| flag.set(true));
+                    if outcome.is_err() {
+                        FAILED.with(|flag| flag.set(true));
+                    }
+                }
+            });
+            IN_HOOK.with(|flag| flag.set(false));
+        }));
+    }
+
+    /// Installs a hook that replaces the queue with a different gated `a` on
+    /// its first call, then clears it. The replacement's predicate is a
+    /// different `Rc`, so a dispatch check that matched only the hook name
+    /// would consume it and run the wrong step; the identity check must
+    /// diagnose the change instead.
+    pub fn install_with_replacement_head() {
+        std::panic::set_hook(Box::new(|_| {
+            if IN_HOOK.with(|flag| flag.get()) {
+                return;
+            }
+            IN_HOOK.with(|flag| flag.set(true));
+            GUARD.with(|slot| {
+                let slot = slot.borrow();
+                if let Some(g) = slot.as_ref() {
+                    let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        if REPLACED.with(|flag| flag.replace(true)) {
+                            g.sequence(|_| {});
+                        } else {
+                            g.sequence(|s| {
+                                s.when(|_: u32| -> bool { false })
+                                    .a(|(), _| WRONG_STEP.with(|count| count.set(count.get() + 1)));
+                            });
+                        }
                     }));
                     REENTERED.with(|flag| flag.set(true));
                     if outcome.is_err() {
@@ -1647,9 +1687,11 @@ fn predicate_panic_with_reentering_hook_stays_alive() {
     drop(g);
 }
 
-/// A caught predicate panic is safe: if a panic hook replaced the queue during
-/// the unwind, dispatch diagnoses the changed head after releasing the borrow,
-/// and the hook may re-enter again without seeing the queue borrowed.
+/// A caught predicate panic is safe: if a panic hook replaced the queue with a
+/// different gated entry during the unwind, dispatch diagnoses the changed
+/// head after releasing the borrow (only `Rc::ptr_eq` identifies it, the hook
+/// name alone matches), and the hook may re-enter again without seeing the
+/// queue borrowed.
 #[test]
 fn caught_predicate_panic_with_changed_head_panics_cleanly() {
     let _hook = panic_hook_guard();
@@ -1665,7 +1707,7 @@ fn caught_predicate_panic_with_changed_head_panics_cleanly() {
     hook_probe::put(g);
 
     let prev = std::panic::take_hook();
-    hook_probe::install();
+    hook_probe::install_with_replacement_head();
     let r = std::panic::catch_unwind(|| shadow_point::invoke!(single::single_sp, a(0)));
     std::panic::set_hook(prev);
 
@@ -1687,6 +1729,11 @@ fn caught_predicate_panic_with_changed_head_panics_cleanly() {
     assert!(
         !hook_probe::failed(),
         "the hook reentered while the queue was borrowed"
+    );
+    assert_eq!(
+        hook_probe::wrong_steps(),
+        0,
+        "the replacement step ran: the check matched the hook name, not the identity"
     );
 
     let g = hook_probe::take();
