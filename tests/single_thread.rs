@@ -1133,7 +1133,8 @@ fn invoke_is_an_expression() {
 /// D26: hook names that mirror fixed machinery names stay legal. The fixed
 /// fields live in `StateFixed`, the generated per-hook fields in `StateRegs`
 /// (both unnamed fields of `State`), shared dispatch machinery (`SequenceHead`,
-/// `PredicateBusy`, `predicate_reentry_panic`) sits in the crate root like
+/// `PredicateBusy`, `predicate_reentry_panic`, `sequence_changed_panic`) sits
+/// in the crate root like
 /// `ExecSink`, the fixed free functions sit in `__sp_impl`, and the generated
 /// per-hook functions live in `__sp_hooks` — so a hook may carry any of those
 /// names. This sync point declares one hook
@@ -1170,7 +1171,11 @@ mod free_names {
             assert_fires(),
             report_mismatch(),
             report_while_unwinding(),
+            // crate-root hidden dispatch machinery
+            SequenceHead(),
+            PredicateBusy(),
             predicate_reentry_panic(),
+            sequence_changed_panic(),
             // the name table and its accessor
             __SP_NAMES(),
             __sp_name(),
@@ -1181,8 +1186,6 @@ mod free_names {
             Owner(),
             Guard(),
             Hooks(),
-            PredicateBusy(),
-            SequenceHead(),
             Default(),
             TL(),
             DEFAULT(),
@@ -1637,6 +1640,53 @@ fn predicate_panic_with_reentering_hook_stays_alive() {
     assert!(
         !hook_probe::failed(),
         "the hook reentered while the busy flag was set"
+    );
+
+    let g = hook_probe::take();
+    g.verify();
+    drop(g);
+}
+
+/// A caught predicate panic is safe: if a panic hook replaced the queue during
+/// the unwind, dispatch diagnoses the changed head after releasing the borrow,
+/// and the hook may re-enter again without seeing the queue borrowed.
+#[test]
+fn caught_predicate_panic_with_changed_head_panics_cleanly() {
+    let _hook = panic_hook_guard();
+
+    let (g, site) = guard_at_caller();
+    g.sequence(|s| {
+        s.when(|_: u32| -> bool {
+            let _ = std::panic::catch_unwind(|| panic!("inner boom"));
+            true
+        })
+        .a(|(), _| ());
+    });
+    hook_probe::put(g);
+
+    let prev = std::panic::take_hook();
+    hook_probe::install();
+    let r = std::panic::catch_unwind(|| shadow_point::invoke!(single::single_sp, a(0)));
+    std::panic::set_hook(prev);
+
+    let msg = panic_message(&r);
+    assert!(msg.contains("shadow-point:"), "{msg}");
+    assert!(
+        msg.contains("had its sequence changed under a `when` predicate"),
+        "{msg}"
+    );
+    assert!(
+        msg.contains(&format!("installed at {site}")),
+        "want the guard(...) site {site}: {msg}"
+    );
+    assert!(!msg.contains("BorrowMutError"), "{msg}");
+    assert!(
+        hook_probe::reentered(),
+        "the hook must have replaced the queue"
+    );
+    assert!(
+        !hook_probe::failed(),
+        "the hook reentered while the queue was borrowed"
     );
 
     let g = hook_probe::take();

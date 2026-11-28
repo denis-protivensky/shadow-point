@@ -88,7 +88,9 @@ reserved-name details are in the `define_sp!` rustdoc.
   gone. No user callback or destructor runs under a state borrow (the `when`
   predicate included). Observable change: calling `sequence` or `verify` on a
   guard from its own `when` predicate now panics with a `shadow-point:`
-  diagnostic naming the guard's install site instead of self-deadlocking.
+  diagnostic naming the guard's install site instead of self-deadlocking; the
+  check is skipped while a panic hook unwinds, and a queue changed under the
+  predicate by that hook is diagnosed before any step runs.
 - Non-`Copy` hook arguments are rejected at the declaration (a nested-fn
   const check spans the declared type) instead of failing inside the
   expansion. Arguments must be `Copy`; declare a reference or raw pointer
