@@ -173,6 +173,66 @@ fn panic_hook_guard() -> std::sync::MutexGuard<'static, ()> {
         .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
+/// Probe for tests that install a process-wide panic hook which re-enters the
+/// guard's `sequence`. The hook runs on the panicking thread, so the state is
+/// a thread-local.
+#[allow(clippy::missing_const_for_thread_local)] // MSRV 1.65: no inline const.
+mod hook_probe {
+    use super::single;
+    use std::cell::{Cell, RefCell};
+
+    thread_local! {
+        static GUARD: RefCell<Option<single::single_sp::Guard<()>>> =
+            RefCell::new(None);
+        static IN_HOOK: Cell<bool> = Cell::new(false);
+        static REENTERED: Cell<bool> = Cell::new(false);
+        static FAILED: Cell<bool> = Cell::new(false);
+    }
+
+    pub fn put(g: single::single_sp::Guard<()>) {
+        GUARD.with(|slot| *slot.borrow_mut() = Some(g));
+    }
+
+    pub fn take() -> single::single_sp::Guard<()> {
+        GUARD
+            .with(|slot| slot.borrow_mut().take())
+            .expect("the guard is in the slot")
+    }
+
+    pub fn reentered() -> bool {
+        REENTERED.with(|flag| flag.get())
+    }
+
+    pub fn failed() -> bool {
+        FAILED.with(|flag| flag.get())
+    }
+
+    /// Installs the hook. On the panic thread it replaces the guard's
+    /// sequence and records the outcome; a recursion guard keeps a nested
+    /// panic (the regression this probe detects) from re-running it.
+    pub fn install() {
+        std::panic::set_hook(Box::new(|_| {
+            if IN_HOOK.with(|flag| flag.get()) {
+                return;
+            }
+            IN_HOOK.with(|flag| flag.set(true));
+            GUARD.with(|slot| {
+                let slot = slot.borrow();
+                if let Some(g) = slot.as_ref() {
+                    let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        g.sequence(|_| {});
+                    }));
+                    REENTERED.with(|flag| flag.set(true));
+                    if outcome.is_err() {
+                        FAILED.with(|flag| flag.set(true));
+                    }
+                }
+            });
+            IN_HOOK.with(|flag| flag.set(false));
+        }));
+    }
+}
+
 /// Pins the ordering-violation panic: the frozen prefix plus the
 /// parameterized tail (`expected `{}` next but `{}` fired`), so
 /// swapped/garbled hook names are caught, not just the prefix.
@@ -1072,9 +1132,11 @@ fn invoke_is_an_expression() {
 
 /// D26: hook names that mirror fixed machinery names stay legal. The fixed
 /// fields live in `StateFixed`, the generated per-hook fields in `StateRegs`
-/// (both unnamed fields of `State`), the fixed free functions sit in
-/// `__sp_impl`, and the generated per-hook functions live in `__sp_hooks` —
-/// so a hook may carry any of those names. This sync point declares one hook
+/// (both unnamed fields of `State`), shared dispatch machinery (`Head`,
+/// `PredicateBusy`, `predicate_reentry_panic`) sits in the crate root like
+/// `ExecSink`, the fixed free functions sit in `__sp_impl`, and the generated
+/// per-hook functions live in `__sp_hooks` — so a hook may carry any of those
+/// names. This sync point declares one hook
 /// per fixed internal name (fields, free functions, types, the name table);
 /// compiling it is half the assertion, firing every hook through `invoke!`
 /// and verifying the counts is the other half. The 7 reserved public names
@@ -1517,69 +1579,67 @@ fn predicate_can_invoke_another_state_that_reenters_the_first() {
 /// released: a panic hook may re-enter the guard's `sequence` without a
 /// `BorrowMutError`.
 #[test]
-// Inline `const` blocks are newer than the 1.65 MSRV.
-#[allow(clippy::missing_const_for_thread_local)]
 fn ordering_violation_panic_hook_sees_no_borrow() {
-    use std::cell::{Cell, RefCell};
-    use std::sync::atomic::AtomicBool;
-
-    thread_local! {
-        static HOOK_GUARD: RefCell<Option<single::single_sp::Guard<()>>> =
-            RefCell::new(None);
-        static IN_HOOK: Cell<bool> = Cell::new(false);
-    }
-
     let _hook = panic_hook_guard();
-    let reentered = Arc::new(AtomicBool::new(false));
-    let failed = Arc::new(AtomicBool::new(false));
 
     let g = single::single_sp::guard(());
     g.sequence(|s| {
         s.a(|(), _| {});
         s.b(|(), _| {});
     });
-    HOOK_GUARD.with(|slot| *slot.borrow_mut() = Some(g));
+    hook_probe::put(g);
 
-    let hook_reentered = reentered.clone();
-    let hook_failed = failed.clone();
     let prev = std::panic::take_hook();
-    std::panic::set_hook(Box::new(move |_| {
-        // A nested panic (the regression this test guards against) runs the
-        // hook again; the recursion guard keeps it from looping.
-        if IN_HOOK.with(|flag| flag.get()) {
-            return;
-        }
-        IN_HOOK.with(|flag| flag.set(true));
-        HOOK_GUARD.with(|slot| {
-            let slot = slot.borrow();
-            if let Some(g) = slot.as_ref() {
-                let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    g.sequence(|_| {});
-                }));
-                hook_reentered.store(true, Ordering::SeqCst);
-                if outcome.is_err() {
-                    hook_failed.store(true, Ordering::SeqCst);
-                }
-            }
-        });
-        IN_HOOK.with(|flag| flag.set(false));
-    }));
+    hook_probe::install();
     let r = std::panic::catch_unwind(|| shadow_point::invoke!(single::single_sp, b(0)));
     std::panic::set_hook(prev);
 
     assert!(r.is_err(), "an out-of-order fire must panic");
     assert!(
-        reentered.load(Ordering::SeqCst),
+        hook_probe::reentered(),
         "the hook must see the installed guard"
     );
     assert!(
-        !failed.load(Ordering::SeqCst),
+        !hook_probe::failed(),
         "the hook reentered while the queue was borrowed"
     );
 
-    let g = HOOK_GUARD
-        .with(|slot| slot.borrow_mut().take())
-        .expect("the guard is in the slot");
+    let g = hook_probe::take();
+    g.verify();
+    drop(g);
+}
+
+/// A predicate panic runs the panic hook while `PredicateBusy` is still set.
+/// The hook's reentry must be allowed and must not become a
+/// panic-inside-a-panic abort.
+#[test]
+fn predicate_panic_with_reentering_hook_stays_alive() {
+    let _hook = panic_hook_guard();
+
+    let g = single::single_sp::guard(());
+    g.sequence(|s| {
+        s.when(|_: u32| -> bool { panic!("predicate boom") })
+            .a(|(), _| ());
+    });
+    hook_probe::put(g);
+
+    let prev = std::panic::take_hook();
+    hook_probe::install();
+    let r = std::panic::catch_unwind(|| shadow_point::invoke!(single::single_sp, a(0)));
+    std::panic::set_hook(prev);
+
+    assert!(r.is_err(), "the predicate panic must surface");
+    assert_eq!(panic_message(&r), "predicate boom");
+    assert!(
+        hook_probe::reentered(),
+        "the hook must see the installed guard while unwinding"
+    );
+    assert!(
+        !hook_probe::failed(),
+        "the hook reentered while the busy flag was set"
+    );
+
+    let g = hook_probe::take();
     g.verify();
     drop(g);
 }
