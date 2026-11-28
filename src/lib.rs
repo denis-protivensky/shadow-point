@@ -1187,10 +1187,9 @@ macro_rules! define_sp {
                             };
                             // Phase 2: evaluate a gated head outside the
                             // borrow. `PredicateBusy` makes a reentrant
-                            // `sequence`/`verify` a diagnosed panic. The queue
-                            // is unchanged unless a panic hook replaced it
-                            // during an unwind — the pure-check contract
-                            // forbids catching that panic and continuing.
+                            // `sequence`/`verify` a diagnosed panic. A caught
+                            // panic may let a hook replace the queue; the
+                            // gated arm then diagnoses the changed head.
                             let (head_expects, consumed) = match head {
                                 $crate::SequenceHead::Fallthrough => (false, None),
                                 $crate::SequenceHead::Consume => (true, borrow_sequence(st).pop_front()),
