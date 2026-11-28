@@ -79,10 +79,18 @@ reserved-name details are in the `define_sp!` rustdoc.
   while an inner guard is live gives no verdict and frees nothing; the last
   owner may be the inner `Guard`. The raise-or-print-on-unwind rule and the
   deliberate leak on a failing thread are unchanged.
-- Counters are a `Vec<AtomicUsize>` sized by the hook list; the `__SP_COUNT`
+- Counters are a `Vec<Cell<usize>>` sized by the hook list; the `__SP_COUNT`
   associated constant and the `[T; N]: Default` (N ≤ 32) ceiling are gone.
   The diagnostics name table lives on as a private `__SP_NAMES` in the
   generated machinery.
+- The generated state of a private guard is single-threaded: `RefCell` for
+  `every`/`sequence` and `Cell` elsewhere; poison recovery and `SeqCst` are
+  gone. No user callback or destructor runs under a state borrow (the `when`
+  predicate included). Observable change: calling `sequence` or `verify` on a
+  guard from its own `when` predicate now panics with a `shadow-point:`
+  diagnostic naming the guard's install site instead of self-deadlocking; the
+  check is skipped while a panic hook unwinds, and a queue changed under the
+  predicate by that hook is diagnosed before any step runs.
 - Non-`Copy` hook arguments are rejected at the declaration (a nested-fn
   const check spans the declared type) instead of failing inside the
   expansion. Arguments must be `Copy`; declare a reference or raw pointer

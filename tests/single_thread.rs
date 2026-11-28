@@ -165,6 +165,114 @@ fn panic_message(r: &std::thread::Result<()>) -> &str {
     }
 }
 
+/// Serializes tests that replace the process-wide panic hook: a concurrent
+/// `set_hook` would steal the other test's hook.
+fn panic_hook_guard() -> std::sync::MutexGuard<'static, ()> {
+    static LOCK: Mutex<()> = Mutex::new(());
+    LOCK.lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// Probe for tests that install a process-wide panic hook which re-enters the
+/// guard's `sequence`. The hook runs on the panicking thread, so the state is
+/// a thread-local.
+#[allow(clippy::missing_const_for_thread_local)] // MSRV 1.65: no inline const.
+mod hook_probe {
+    use super::single;
+    use std::cell::{Cell, RefCell};
+
+    thread_local! {
+        static GUARD: RefCell<Option<single::single_sp::Guard<()>>> =
+            RefCell::new(None);
+        static IN_HOOK: Cell<bool> = Cell::new(false);
+        static REENTERED: Cell<bool> = Cell::new(false);
+        static FAILED: Cell<bool> = Cell::new(false);
+        static REPLACED: Cell<bool> = Cell::new(false);
+        static WRONG_STEP: Cell<usize> = Cell::new(0);
+    }
+
+    pub fn put(g: single::single_sp::Guard<()>) {
+        GUARD.with(|slot| *slot.borrow_mut() = Some(g));
+    }
+
+    pub fn take() -> single::single_sp::Guard<()> {
+        GUARD
+            .with(|slot| slot.borrow_mut().take())
+            .expect("the guard is in the slot")
+    }
+
+    pub fn reentered() -> bool {
+        REENTERED.with(|flag| flag.get())
+    }
+
+    pub fn failed() -> bool {
+        FAILED.with(|flag| flag.get())
+    }
+
+    pub fn wrong_steps() -> usize {
+        WRONG_STEP.with(|count| count.get())
+    }
+
+    /// Installs the hook. On the panic thread it replaces the guard's
+    /// sequence and records the outcome; a recursion guard keeps a nested
+    /// panic (the regression this probe detects) from re-running it.
+    pub fn install() {
+        std::panic::set_hook(Box::new(|_| {
+            if IN_HOOK.with(|flag| flag.get()) {
+                return;
+            }
+            IN_HOOK.with(|flag| flag.set(true));
+            GUARD.with(|slot| {
+                let slot = slot.borrow();
+                if let Some(g) = slot.as_ref() {
+                    let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        g.sequence(|_| {});
+                    }));
+                    REENTERED.with(|flag| flag.set(true));
+                    if outcome.is_err() {
+                        FAILED.with(|flag| flag.set(true));
+                    }
+                }
+            });
+            IN_HOOK.with(|flag| flag.set(false));
+        }));
+    }
+
+    /// Installs a hook that replaces the queue with a different gated `a` on
+    /// its first call, then clears it. The replacement's predicate is a
+    /// different `Rc`, so a dispatch check that matched only the hook name
+    /// would consume it and run the wrong step; the identity check must
+    /// diagnose the change instead.
+    pub fn install_with_replacement_head() {
+        std::panic::set_hook(Box::new(|_| {
+            if IN_HOOK.with(|flag| flag.get()) {
+                return;
+            }
+            IN_HOOK.with(|flag| flag.set(true));
+            GUARD.with(|slot| {
+                let slot = slot.borrow();
+                if let Some(g) = slot.as_ref() {
+                    let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        if REPLACED.with(|flag| flag.replace(true)) {
+                            g.sequence(|_| {});
+                        } else {
+                            g.sequence(|s| {
+                                s.when(|_: u32| -> bool { false })
+                                    .a(|(), _| WRONG_STEP.with(|count| count.set(count.get() + 1)));
+                            });
+                        }
+                    }));
+                    REENTERED.with(|flag| flag.set(true));
+                    if outcome.is_err() {
+                        FAILED.with(|flag| flag.set(true));
+                    }
+                }
+            });
+            IN_HOOK.with(|flag| flag.set(false));
+        }));
+    }
+}
+
 /// Pins the ordering-violation panic: the frozen prefix plus the
 /// parameterized tail (`expected `{}` next but `{}` fired`), so
 /// swapped/garbled hook names are caught, not just the prefix.
@@ -983,6 +1091,7 @@ fn verify_rejects_an_extra_fire() {
 #[test]
 fn verify_panic_points_at_the_caller() {
     use std::panic::{catch_unwind, AssertUnwindSafe};
+    let _hook = panic_hook_guard();
     let g = single::single_sp::guard(());
     // A marker no neighboring test uses: the hook is process-global while
     // this test has it installed, so another test's panic must not match.
@@ -1063,9 +1172,12 @@ fn invoke_is_an_expression() {
 
 /// D26: hook names that mirror fixed machinery names stay legal. The fixed
 /// fields live in `StateFixed`, the generated per-hook fields in `StateRegs`
-/// (both unnamed fields of `State`), the fixed free functions sit in
-/// `__sp_impl`, and the generated per-hook functions live in `__sp_hooks` —
-/// so a hook may carry any of those names. This sync point declares one hook
+/// (both unnamed fields of `State`), shared dispatch machinery (`SequenceHead`,
+/// `PredicateBusy`, `predicate_reentry_panic`, `sequence_changed_panic`) sits
+/// in the crate root like
+/// `ExecSink`, the fixed free functions sit in `__sp_impl`, and the generated
+/// per-hook functions live in `__sp_hooks` — so a hook may carry any of those
+/// names. This sync point declares one hook
 /// per fixed internal name (fields, free functions, types, the name table);
 /// compiling it is half the assertion, firing every hook through `invoke!`
 /// and verifying the counts is the other half. The 7 reserved public names
@@ -1084,6 +1196,7 @@ mod free_names {
             __sp_calls(),
             __sp_expected(),
             __sp_reported(),
+            __sp_predicate_busy(),
             // fixed free functions and constructors
             new_state(),
             new_owner(),
@@ -1093,10 +1206,16 @@ mod free_names {
             set_expected(),
             set_expected_if_unset(),
             build_sequence(),
+            borrow_sequence(),
             set_every(),
             assert_fires(),
             report_mismatch(),
             report_while_unwinding(),
+            // crate-root hidden dispatch machinery
+            SequenceHead(),
+            PredicateBusy(),
+            predicate_reentry_panic(),
+            sequence_changed_panic(),
             // the name table and its accessor
             __SP_NAMES(),
             __sp_name(),
@@ -1223,4 +1342,401 @@ fn non_send_state_and_dispatch_captures_are_legal() {
     shadow_point::invoke!(single::single_sp, b(0));
     g.verify();
     assert_eq!(*hits.borrow(), [1, 1, 1]);
+}
+
+/// Installs a guard at the caller's location and returns it with that
+/// location, so a diagnostic's `installed at` is asserted without `line!`
+/// arithmetic.
+#[track_caller]
+fn guard_at_caller() -> (
+    single::single_sp::Guard<()>,
+    &'static std::panic::Location<'static>,
+) {
+    (single::single_sp::guard(()), std::panic::Location::caller())
+}
+
+/// Drives one gated `a` fire through a predicate that re-enters the guard.
+/// `reenter` must trip the documented diagnostic. Afterwards the sequence is
+/// replaced (breaking the Rc cycle `predicate -> slot -> Guard -> state ->
+/// sequence`) and the guard drops clean.
+#[track_caller]
+fn assert_predicate_reentry(reenter: fn(&single::single_sp::Guard<()>)) {
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    let (g, site) = guard_at_caller();
+    let slot: Rc<RefCell<Option<single::single_sp::Guard<()>>>> = Rc::new(RefCell::new(None));
+    let registered = slot.clone();
+    g.sequence(move |s| {
+        s.when(move |_: u32| {
+            let slot = registered.borrow();
+            let g = slot.as_ref().expect("the guard is in the slot");
+            reenter(g);
+            true
+        })
+        .a(|(), _| ());
+    });
+    *slot.borrow_mut() = Some(g);
+
+    let r = std::panic::catch_unwind(|| shadow_point::invoke!(single::single_sp, a(0)));
+    let msg = panic_message(&r);
+    assert!(msg.contains("shadow-point:"), "{msg}");
+    assert!(msg.contains("inside a `when` predicate"), "{msg}");
+    assert!(msg.contains("pure check"), "{msg}");
+    assert!(
+        msg.contains(&format!("installed at {site}")),
+        "want the guard(...) site {site}: {msg}"
+    );
+    assert!(
+        !msg.contains("BorrowMutError"),
+        "a bare RefCell panic leaked: {msg}"
+    );
+
+    let g = slot.borrow_mut().take().expect("the guard is in the slot");
+    g.sequence(|s| {
+        s.a(|(), _| ());
+    });
+    shadow_point::invoke!(single::single_sp, a(0));
+    g.verify();
+    drop(g);
+}
+
+#[test]
+fn when_predicate_reentering_sequence_panics_with_domain_message() {
+    assert_predicate_reentry(|g| {
+        g.sequence(|s| {
+            s.c(|(), _| ());
+        });
+    });
+}
+
+#[test]
+fn when_predicate_reentering_verify_panics_with_domain_message() {
+    assert_predicate_reentry(|g| g.verify());
+}
+
+/// A predicate panic unwinds out of dispatch; the gated entry stays at the
+/// head, and a later clean drop reports it rather than a borrow error.
+#[test]
+fn panicking_when_predicate_leaves_the_sequence_trail() {
+    let g = single::single_sp::guard(());
+    g.sequence(|s| {
+        s.when(|_: u32| -> bool { panic!("predicate boom") })
+            .a(|(), _| ());
+    });
+    let r = std::panic::catch_unwind(|| shadow_point::invoke!(single::single_sp, a(0)));
+    assert_eq!(panic_message(&r), "predicate boom");
+
+    let d = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(g)));
+    let msg = panic_message(&d);
+    assert!(msg.contains("sequence not fully consumed"), "{msg}");
+    assert!(!msg.contains("inside a `when` predicate"), "{msg}");
+}
+
+/// Replacing a sequence destroys the old queue after the borrow is released:
+/// a captured value whose `Drop` re-enters `sequence` must not see a borrow
+/// conflict, and its registration is the one that stays installed.
+#[test]
+fn replaced_sequence_is_dropped_outside_the_borrow() {
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    struct ReenterOnDrop(Rc<RefCell<Option<single::single_sp::Guard<()>>>>);
+    impl Drop for ReenterOnDrop {
+        fn drop(&mut self) {
+            if let Some(g) = self.0.borrow().as_ref() {
+                g.sequence(|s| {
+                    s.c(|(), _| ());
+                });
+            }
+        }
+    }
+
+    let slot: Rc<RefCell<Option<single::single_sp::Guard<()>>>> = Rc::new(RefCell::new(None));
+    let g = single::single_sp::guard(());
+    let marker = ReenterOnDrop(slot.clone());
+    g.sequence(|s| {
+        s.a(move |(), _| drop(marker));
+    });
+    *slot.borrow_mut() = Some(g);
+
+    // The replacement drops the old queue; the marker's `Drop` registers `c`,
+    // replacing the `b` registration made by this call.
+    slot.borrow()
+        .as_ref()
+        .expect("the guard is in the slot")
+        .sequence(|s| {
+            s.b(|(), _| ());
+        });
+
+    shadow_point::invoke!(single::single_sp, c(0));
+    slot.borrow()
+        .as_ref()
+        .expect("the guard is in the slot")
+        .verify();
+    let g = slot.borrow_mut().take().expect("the guard is in the slot");
+    drop(g);
+}
+
+/// The same drop-outside-the-borrow rule for `every`: the old registration's
+/// captured destructor may re-enter `every`, and its registration wins.
+#[test]
+fn replaced_every_is_dropped_outside_the_borrow() {
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    struct ReenterOnDrop {
+        slot: Rc<RefCell<Option<single::single_sp::Guard<()>>>>,
+        hits: C,
+    }
+    impl Drop for ReenterOnDrop {
+        fn drop(&mut self) {
+            if let Some(g) = self.slot.borrow().as_ref() {
+                let hits = self.hits.clone();
+                g.every(|e| {
+                    e.c(move |(), _| hits.inc());
+                });
+            }
+        }
+    }
+
+    let hits = C::new();
+    let slot: Rc<RefCell<Option<single::single_sp::Guard<()>>>> = Rc::new(RefCell::new(None));
+    let g = single::single_sp::guard(());
+    let marker = ReenterOnDrop {
+        slot: slot.clone(),
+        hits: hits.clone(),
+    };
+    g.every(|e| {
+        e.a(move |(), _| {
+            let _ = &marker;
+        });
+    });
+    *slot.borrow_mut() = Some(g);
+
+    // The replacement drops the old `Every`; the marker's `Drop` registers
+    // `c`, replacing the `b` registration made by this call.
+    slot.borrow()
+        .as_ref()
+        .expect("the guard is in the slot")
+        .every(|e| {
+            e.b(|(), _| ());
+        });
+
+    shadow_point::invoke!(single::single_sp, c(0));
+    assert_eq!(
+        hits.get(),
+        1,
+        "the every registration made from Drop must be the live one"
+    );
+    slot.borrow()
+        .as_ref()
+        .expect("the guard is in the slot")
+        .verify();
+    let g = slot.borrow_mut().take().expect("the guard is in the slot");
+    drop(g);
+}
+
+/// The documented boundary: `fires`, `every`, and fire-once registration from
+/// a predicate are not diagnosed.
+#[test]
+fn predicate_registrations_are_not_diagnosed() {
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    let slot: Rc<RefCell<Option<single::single_sp::Guard<()>>>> = Rc::new(RefCell::new(None));
+    let g = single::single_sp::guard(());
+    let registered = slot.clone();
+    g.sequence(move |s| {
+        s.when(move |_: u32| {
+            let slot = registered.borrow();
+            let g = slot.as_ref().expect("the guard is in the slot");
+            g.fires(single::single_sp::c, 1);
+            g.every(|e| {
+                e.b(|(), _| ());
+            });
+            g.c(|(), _| ());
+            true
+        })
+        .a(|(), _| ());
+    });
+    *slot.borrow_mut() = Some(g);
+
+    let r = std::panic::catch_unwind(|| shadow_point::invoke!(single::single_sp, a(0)));
+    if r.is_err() {
+        panic!(
+            "predicate registrations must not be diagnosed: {}",
+            panic_message(&r)
+        );
+    }
+    shadow_point::invoke!(single::single_sp, c(0));
+    shadow_point::invoke!(single::single_sp, b(0));
+    let g = slot.borrow_mut().take().expect("the guard is in the slot");
+    g.verify();
+    drop(g);
+}
+
+/// The busy flag is per state: a predicate on A may invoke B, and a B callback
+/// that re-enters A's queue gets A's diagnostic, not B's.
+#[test]
+fn predicate_can_invoke_another_state_that_reenters_the_first() {
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    let (a, site) = guard_at_caller();
+    let slot: Rc<RefCell<Option<single::single_sp::Guard<()>>>> = Rc::new(RefCell::new(None));
+    let registered = slot.clone();
+    a.sequence(move |s| {
+        s.when(move |_: u32| {
+            let b = first::first_sp::guard(());
+            let b_slot = registered.clone();
+            b.ping(move |(), _| {
+                let slot = b_slot.borrow();
+                let a = slot.as_ref().expect("A is in the slot");
+                a.sequence(|_| {});
+            });
+            shadow_point::invoke!(first::first_sp, ping(0));
+            true
+        })
+        .a(|(), _| ());
+    });
+    *slot.borrow_mut() = Some(a);
+
+    let r = std::panic::catch_unwind(|| shadow_point::invoke!(single::single_sp, a(0)));
+    let msg = panic_message(&r);
+    assert!(msg.contains("shadow-point:"), "{msg}");
+    assert!(msg.contains("inside a `when` predicate"), "{msg}");
+    assert!(
+        msg.contains(&format!("installed at {site}")),
+        "want A's guard(...) site {site}: {msg}"
+    );
+    assert!(!msg.contains("BorrowMutError"), "{msg}");
+
+    let a = slot.borrow_mut().take().expect("A is in the slot");
+    a.sequence(|_| {});
+    a.verify();
+    drop(a);
+}
+
+/// The ordering-violation panic is raised after the sequence borrow is
+/// released: a panic hook may re-enter the guard's `sequence` without a
+/// `BorrowMutError`.
+#[test]
+fn ordering_violation_panic_hook_sees_no_borrow() {
+    let _hook = panic_hook_guard();
+
+    let g = single::single_sp::guard(());
+    g.sequence(|s| {
+        s.a(|(), _| {});
+        s.b(|(), _| {});
+    });
+    hook_probe::put(g);
+
+    let prev = std::panic::take_hook();
+    hook_probe::install();
+    let r = std::panic::catch_unwind(|| shadow_point::invoke!(single::single_sp, b(0)));
+    std::panic::set_hook(prev);
+
+    assert!(r.is_err(), "an out-of-order fire must panic");
+    assert!(
+        hook_probe::reentered(),
+        "the hook must see the installed guard"
+    );
+    assert!(
+        !hook_probe::failed(),
+        "the hook reentered while the queue was borrowed"
+    );
+
+    let g = hook_probe::take();
+    g.verify();
+    drop(g);
+}
+
+/// A predicate panic runs the panic hook while `PredicateBusy` is still set.
+/// The hook's reentry must be allowed and must not become a
+/// panic-inside-a-panic abort.
+#[test]
+fn predicate_panic_with_reentering_hook_stays_alive() {
+    let _hook = panic_hook_guard();
+
+    let g = single::single_sp::guard(());
+    g.sequence(|s| {
+        s.when(|_: u32| -> bool { panic!("predicate boom") })
+            .a(|(), _| ());
+    });
+    hook_probe::put(g);
+
+    let prev = std::panic::take_hook();
+    hook_probe::install();
+    let r = std::panic::catch_unwind(|| shadow_point::invoke!(single::single_sp, a(0)));
+    std::panic::set_hook(prev);
+
+    assert!(r.is_err(), "the predicate panic must surface");
+    assert_eq!(panic_message(&r), "predicate boom");
+    assert!(
+        hook_probe::reentered(),
+        "the hook must see the installed guard while unwinding"
+    );
+    assert!(
+        !hook_probe::failed(),
+        "the hook reentered while the busy flag was set"
+    );
+
+    let g = hook_probe::take();
+    g.verify();
+    drop(g);
+}
+
+/// A caught predicate panic is safe: if a panic hook replaced the queue with a
+/// different gated entry during the unwind, dispatch diagnoses the changed
+/// head after releasing the borrow (only `Rc::ptr_eq` identifies it, the hook
+/// name alone matches), and the hook may re-enter again without seeing the
+/// queue borrowed.
+#[test]
+fn caught_predicate_panic_with_changed_head_panics_cleanly() {
+    let _hook = panic_hook_guard();
+
+    let (g, site) = guard_at_caller();
+    g.sequence(|s| {
+        s.when(|_: u32| -> bool {
+            let _ = std::panic::catch_unwind(|| panic!("inner boom"));
+            true
+        })
+        .a(|(), _| ());
+    });
+    hook_probe::put(g);
+
+    let prev = std::panic::take_hook();
+    hook_probe::install_with_replacement_head();
+    let r = std::panic::catch_unwind(|| shadow_point::invoke!(single::single_sp, a(0)));
+    std::panic::set_hook(prev);
+
+    let msg = panic_message(&r);
+    assert!(msg.contains("shadow-point:"), "{msg}");
+    assert!(
+        msg.contains("had its sequence changed under a `when` predicate"),
+        "{msg}"
+    );
+    assert!(
+        msg.contains(&format!("installed at {site}")),
+        "want the guard(...) site {site}: {msg}"
+    );
+    assert!(!msg.contains("BorrowMutError"), "{msg}");
+    assert!(
+        hook_probe::reentered(),
+        "the hook must have replaced the queue"
+    );
+    assert!(
+        !hook_probe::failed(),
+        "the hook reentered while the queue was borrowed"
+    );
+    assert_eq!(
+        hook_probe::wrong_steps(),
+        0,
+        "the replacement step ran: the check matched the hook name, not the identity"
+    );
+
+    let g = hook_probe::take();
+    g.verify();
+    drop(g);
 }
