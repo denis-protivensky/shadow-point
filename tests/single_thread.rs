@@ -1132,7 +1132,7 @@ fn invoke_is_an_expression() {
 
 /// D26: hook names that mirror fixed machinery names stay legal. The fixed
 /// fields live in `StateFixed`, the generated per-hook fields in `StateRegs`
-/// (both unnamed fields of `State`), shared dispatch machinery (`Head`,
+/// (both unnamed fields of `State`), shared dispatch machinery (`SequenceHead`,
 /// `PredicateBusy`, `predicate_reentry_panic`) sits in the crate root like
 /// `ExecSink`, the fixed free functions sit in `__sp_impl`, and the generated
 /// per-hook functions live in `__sp_hooks` — so a hook may carry any of those
@@ -1182,7 +1182,7 @@ mod free_names {
             Guard(),
             Hooks(),
             PredicateBusy(),
-            Head(),
+            SequenceHead(),
             Default(),
             TL(),
             DEFAULT(),
