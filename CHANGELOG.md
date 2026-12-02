@@ -145,8 +145,9 @@ assert absence, or split tests that cover different branches.
   window is the time to narrow the public metadata surface.
 
 ### Removed
-- Shared installations: `Shared<T>`, `shared(value)`, `install_shared`,
-  `shared.install()`, and `SharedGuard`.
+- Shared installations: 0.4.x `install_shared(value)` and
+  `shared.install()` (`XSharedSp<T>`, `XSharedGuard<T>`); the 0.5.0
+  module's `shared(value)`, `Shared<T>`, and `shared.guard()`.
 - The shared-park dispatch arm, the sequence condvar,
   `park_timeout()`, `SP_PARK_TIMEOUT_MS`, and the timeout cache/resolver with
   their tests (`tests/park_timeout_env.rs`, the resolver unit tests, the
