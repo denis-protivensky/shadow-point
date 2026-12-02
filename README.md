@@ -6,7 +6,7 @@
 [![License](https://img.shields.io/crates/l/shadow-point)](#license)
 [![CI](https://github.com/denis-protivensky/shadow-point/actions/workflows/ci.yml/badge.svg)](https://github.com/denis-protivensky/shadow-point/actions/workflows/ci.yml)
 
-**Make races repeat.** `shadow-point` lets you pick an interleaving and
+**No more flaky tests.** `shadow-point` lets you pick an interleaving and
 reproduce it in a Rust unit test. A hook runs the competing operation on
 the same value, just before the operation under test takes effect.
 
