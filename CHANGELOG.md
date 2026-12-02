@@ -130,14 +130,14 @@ assert absence, or split tests that cover different branches.
 - The reserved-hook-name list is rebuilt for the module surface (7 names,
   plain and raw): the fixed public names (`sequence`, `every`, `fires`,
   `verify`, `guard`, `with_dyn`, `when`) get the diagnostic as themselves
-  and as `r#sequence`-style raw identifiers. `shared` and `clone` are no longer reserved: there is
-  no `Shared` type and no generated `Clone` impl to shadow. All fixed
-  machinery lives in a private submodule; fixed fields sit in `StateFixed`
-  and the generated per-hook fields in `StateRegs`, both unnamed fields of
-  `State`, so any other identifier (`value`, `state`, `new`, `hook`, `f`,
-  `NAMES`, `__SP_NAMES`, `__sp_state`, `__sp_value`, `__sp_fixed`, …) is a
-  legal hook name; the reserved names are rejected with a friendly
-  `compile_error!` rather than a raw duplicate-definition error.
+  and as `r#sequence`-style raw identifiers. `shared` is no longer reserved.
+  All fixed machinery lives in a private submodule; fixed fields sit in
+  `StateFixed` and the generated per-hook fields in `StateRegs`, both
+  unnamed fields of `State`, so any other identifier (`value`, `state`,
+  `new`, `hook`, `f`, `NAMES`, `__SP_NAMES`, `__sp_state`, `__sp_value`,
+  `__sp_fixed`, …) is a legal hook name; the reserved names are rejected
+  with a friendly `compile_error!` rather than a raw duplicate-definition
+  error.
 - `SP_TRACE` prints the zero-based call index, the same value
   `current_fire()` reports (0.4.0 printed `index + 1`).
 - `Hook` no longer derives `Hash`, and `FireInfo` no longer derives
