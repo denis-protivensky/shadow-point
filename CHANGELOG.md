@@ -17,13 +17,43 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [0.5.0] - Unreleased
 
-Breaking release: the namespace and types change, the 0.4.0 deprecations are
-removed, and the `paste` dependency is dropped. For a private guard,
-counting semantics are unchanged from 0.4.0 — names, types, and ownership
-move — and there is one install mode, the private `Guard`; shared-mode
-counts, previously totals across the shared state, become per guard. See
-the README "Migrating from 0.4.x" for the call-site map; the `Copy` and
-reserved-name details are in the `define_sp!` rustdoc.
+Breaking release. `define_sp!` now generates a module, and each firing
+thread installs its own guard. The removed APIs are listed below.
+
+### Migrating to 0.5.0
+
+**Update call sites.** Apply these syntax changes wherever you declare or
+use hooks. For code that already used a private guard, expected fire counts
+work as in 0.4.x.
+
+| In 0.4.x | In 0.5.0 |
+|---|---|
+| `define_sp! { pub prefix Register { … } }` | `define_sp! { pub mod register_sp { … } }` |
+| `RegisterSp::install_guard(v)` | `register_sp::guard(v)` |
+| `invoke!(RegisterSp, before_store(v))` | `invoke!(register_sp, before_store(v))` |
+| `RegisterSp::before_store` | `register_sp::before_store` |
+| `s.before_store_when(pred, f)` | `s.when(pred).before_store(f)` |
+| `guard.before_store(f).expect(n)` | `guard.before_store(f).fires(n)` |
+| `guard.expect_calls(RegisterSp::before_store, n)` | `guard.fires(register_sp::before_store, n)` |
+
+If you name the generated types explicitly, use `register_sp::Guard<T>`
+and `register_sp::Hook`. Rename any hook that now uses a reserved name
+(`sequence`, `every`, `fires`, `verify`, `guard`, `with_dyn`, or `when`).
+Hook arguments must be `Copy`. Use a shared reference to pass a non-`Copy`
+value without moving it.
+
+**From a shared guard.** Share the value with `Arc<T>` and install
+`register_sp::guard(Arc::clone(&value))` inside each firing worker. Move
+`every`, count assertions, `verify`, and sequence steps to the worker
+that fires those hooks. Counts are now per guard. For cross-thread order,
+wait on a `Gate` in the worker body, with a local `Duration` passed to
+`must_wait` or `wait_timeout`. See [the two-writer example](examples/register_writers.rs).
+
+**Check guard lifetimes and sequences.** Keep each `!Send` guard on its
+installing thread and drop nested guards in reverse order. Assertions and
+reclamation run when the last owner of the installation goes away. Every
+sequence step is required. Replace `optional()` with `fires(hook, 0)` to
+assert absence, or split tests that cover different branches.
 
 ### Changed
 - `define_sp!` now generates a **module**: `define_sp! { pub mod name { … } }`.
@@ -113,11 +143,8 @@ reserved-name details are in the `define_sp!` rustdoc.
   window is the time to narrow the public metadata surface.
 
 ### Removed
-- The shared mode: `Shared<T>` with its full registration (`sequence`,
-  `every`, `fires`, `verify`), `shared(value)`/`install_shared`, and the
-  attach path (0.4.x `shared.install()` / `SharedGuard`; the 0.5.0
-  module's `shared.guard()`). Migration: one private `guard` per firing
-  thread; `sequence` per worker; gates for cross-thread order.
+- Shared installations: `Shared<T>`, `shared(value)`, `install_shared`,
+  `shared.install()`, and `SharedGuard`.
 - The shared-park dispatch arm, the sequence condvar,
   `park_timeout()`, `SP_PARK_TIMEOUT_MS`, and the timeout cache/resolver with
   their tests (`tests/park_timeout_env.rs`, the resolver unit tests, the
