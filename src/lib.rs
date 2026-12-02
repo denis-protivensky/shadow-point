@@ -20,8 +20,10 @@
 /// The macro is a block expression that returns `()`. In a build with
 /// `cfg(test)`, it evaluates the arguments even when the current thread has
 /// no guard. Outside `cfg(test)`, the block is empty and the arguments are
-/// never evaluated. A separate integration test in `tests/` does not enable
-/// `cfg(test)` in the library it calls.
+/// never evaluated. `cfg(test)` is per crate: a `tests/` integration test
+/// compiles its own crate with it, but the library it calls is built without
+/// it, so the library's `#[cfg(test)]` hooks are absent and its `invoke!`
+/// sites compile to empty blocks.
 ///
 /// # Dev-dependency seam
 ///
@@ -127,7 +129,8 @@ pub fn trace_enabled() -> bool {
 /// return immediately while the flag stays set. If you call
 /// [`clear`](Self::clear) before a woken waiter checks the flag, that waiter
 /// can miss the signal. Before reusing a gate, make sure the previous waiters
-/// have observed it.
+/// have observed it. A poisoned lock, such as a panicking waiter, is
+/// recovered.
 ///
 /// # Where to set and wait
 ///
@@ -508,7 +511,8 @@ pub fn sequence_changed_panic(site: &'static std::panic::Location<'static>) -> !
 /// A `when` predicate takes the hook arguments (`Fn(args…) -> bool`).
 /// Keep it free of side effects. It runs only when the matching step is
 /// first in the queue. Calling `sequence` or `verify` on the same guard
-/// from the predicate panics.
+/// from the predicate panics; other registrations from it are allowed but
+/// not checked.
 ///
 /// Callbacks run inside the instrumented function, which may still hold
 /// locks. Record events and signal other threads from callbacks. See
@@ -1218,9 +1222,12 @@ macro_rules! define_sp {
                 /// unwinding, the guarded value's destructor is skipped.
                 ///
                 /// Drop nested guards of the same module in reverse order.
-                /// Dropping the outer guard first detaches the inner guard.
-                /// The inner guard can then restore the outer installation
-                /// after its guard has gone, delaying its assertions.
+                /// Dropping the outer guard first detaches the inner guard:
+                /// its fires become no-ops, so counts it still expects fail
+                /// at its drop. The inner guard's drop then restores the
+                /// outer installation with no guard alive, and the outer's
+                /// verdict runs only when that slot is replaced or the
+                /// thread ends.
                 #[clippy::has_significant_drop]
                 #[must_use]
                 pub struct Guard<T: 'static> {

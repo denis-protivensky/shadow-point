@@ -37,7 +37,9 @@ work as in 0.4.x.
 | `guard.expect_calls(RegisterSp::before_store, n)` | `guard.fires(register_sp::before_store, n)` |
 
 If you name the generated types explicitly, use `register_sp::Guard<T>`
-and `register_sp::Hook`. Rename any hook that now uses a reserved name
+and `register_sp::Hook`. Remove `SyncPoint` impls and bounds; `Hook` no
+longer implements `Hash`, and `FireInfo` no longer implements
+`PartialEq`/`Eq`. Rename any hook that now uses a reserved name
 (`sequence`, `every`, `fires`, `verify`, `guard`, `with_dyn`, or `when`).
 Hook arguments must be `Copy`. Use a shared reference to pass a non-`Copy`
 value without moving it.
