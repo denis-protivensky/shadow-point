@@ -228,7 +228,7 @@ cargo test --example register_writers
 
 See the [0.5.0 migration guide in the changelog][migration-050].
 
-[migration-050]: https://github.com/denis-protivensky/shadow-point/blob/main/CHANGELOG.md#migrating-to-050
+[migration-050]: https://github.com/denis-protivensky/shadow-point/blob/v0.5.0/CHANGELOG.md#migrating-to-050
 
 ## FAQ
 
