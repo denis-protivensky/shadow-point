@@ -6,11 +6,9 @@
 [![License](https://img.shields.io/crates/l/shadow-point)](#license)
 [![CI](https://github.com/denis-protivensky/shadow-point/actions/workflows/ci.yml/badge.svg)](https://github.com/denis-protivensky/shadow-point/actions/workflows/ci.yml)
 
-**No more flaky tests.** `shadow-point` lets you name one interleaving of a
-concurrent operation and replay it. A hook sits at the operation's
-linearization point: the instant it takes effect. Its closure runs the
-competing operation right there, on the same value. One test, one trace,
-the same result every run.
+**No more flaky tests.** `shadow-point` lets you pick an interleaving and
+reproduce it in a Rust unit test. A hook runs the competing operation on
+the same value, just before the operation under test takes effect.
 
 The guard is private to the thread that installs it. On one thread the
 operation under test and the interferer alternate at the hook — concurrency
@@ -226,53 +224,11 @@ cargo test --example register_writers
 `cargo test` alone does not run example tests; use `--examples` or
 `--all-targets` in CI.
 
-## Migrating from 0.4.x
+## Upgrading from 0.4.x
 
-0.5.0 is a breaking release: the namespace and the types change, the 0.4.0
-deprecations are removed, and the `paste` dependency is dropped. For a
-private guard, counting semantics are unchanged; there is one install mode,
-the private `Guard`. Shared-mode counts were totals across the shared state;
-they become per guard (see "Shared-mode users" below).
+See the [0.5.0 migration guide in the changelog][migration-050].
 
-- Declaration: `define_sp! { pub prefix Register { … } }` →
-  `define_sp! { pub mod register_sp { … } }`. The generated type names are
-  gone; the surface is `guard`, `Guard`, `Hook`, and a hook constant per
-  hook.
-- Constructors: `RegisterSp::install_guard(v)` → `register_sp::guard(v)`.
-  The shared mode is gone: `install_shared`/`shared(v)`/`Shared<T>`, the
-  0.4.x attach `shared.install()` (returning `SharedGuard`), and the
-  0.5.0 module name `shared.guard()` have no replacement — give every
-  firing thread its own private guard (see "Using guards across threads").
-  The 0.4.x guards were `Send`: moving one across threads compiled and was
-  a silent runtime trap. The new `Guard<T>` is `!Send` (0.5.0): moving one
-  is a compile error.
-- Shared-mode users: the old `Shared` handle's `every`/`fires`/`verify`
-  registrations become per-worker registrations on each guard; counts are
-  per guard, not a total across the shared state; `sequence` is per guard.
-  There is no central registration to move.
-- Shared `sequence` and parking are gone (parking inside dispatch could
-  deadlock on the production locks the parked frame holds). Gates in the
-  worker bodies are the replacement — see `examples/register_writers.rs`
-  and "Using guards across threads". `park_timeout()` and `SP_PARK_TIMEOUT_MS`
-  are gone with it — a gate-wait budget is test policy: a local `Duration`
-  constant passed to `must_wait`/`wait_timeout`.
-- `invoke!(RegisterSp, before_store(v))` →
-  `invoke!(register_sp, before_store(v))`; it is now a block expression
-  (works as a closure body / block tail / `let` initializer). Hook
-  identifiers: `RegisterSp::before_store` → `register_sp::before_store`.
-- Gated step: `s.<name>_when(pred, f)` → `s.when(pred).<name>(f)`.
-- Removed: `.expect(n)` → `.fires(n)`; `.expect_calls(hook, n)` →
-  `fires(hook, n)`; `optional()` — every entry is mandatory, use
-  `fires(hook, 0)` for "must not fire" or split the test. Both `fires`
-  forms return the handle: `guard.a(f).fires(2).b(h).fires(1)`.
-- Hook arguments must be `Copy` (rejected at the declaration now); declare
-  a reference or raw pointer when the call site keeps the value. Reserved
-  hook names are the fixed surface (`sequence`, `every`, `fires`, `verify`,
-  `guard`, `with_dyn`, `when`); `shared` and `clone` are no longer
-  reserved. Details: `define_sp!` rustdoc, "Hook arguments" / "Reserved
-  hook names".
-- Ownership: assertions and reclamation run at the last owner's drop; see
-  "Reclamation and ownership" below.
+[migration-050]: https://github.com/denis-protivensky/shadow-point/blob/main/CHANGELOG.md#migrating-to-050
 
 ## FAQ
 

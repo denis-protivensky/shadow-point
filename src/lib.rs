@@ -12,27 +12,28 @@
 
 // --- invoke! macro ---
 
-/// Invoke the currently installed sync-point hook.
+/// Fire a hook on the current thread with `invoke!(module_path, hook(args))`.
 ///
-/// Takes the sync-point module path and a plain `hook(args…)` call; dispatch
-/// prepends the guarded `&T`, so it is not written at the call site. It
-/// expands to a block expression (`{ #[cfg(test)] { … } }`): a real dispatch
-/// under `#[cfg(test)]`, an empty block otherwise. It works as a statement
-/// (`invoke!(…);`) and in expression position — a closure body, a block's
-/// trailing value, `let () = invoke!(…);` — in both test and production
-/// builds. The outer brace pair is what makes the expression form legal: a
-/// bare `#[cfg(test)]`-attributed block is a statement, not an expression.
-/// Production builds carry no dispatch code and never resolve the crate.
+/// Pass the declared hook arguments. Dispatch supplies the guarded `&T`
+/// to the registered closures.
+///
+/// The macro is a block expression that returns `()`. In a build with
+/// `cfg(test)`, it evaluates the arguments even when the current thread has
+/// no guard. Outside `cfg(test)`, the block is empty and the arguments are
+/// never evaluated. `cfg(test)` is per crate: a `tests/` integration test
+/// compiles its own crate with it, but the library it calls is built without
+/// it, so the library's `#[cfg(test)]` hooks are absent and its `invoke!`
+/// sites compile to empty blocks.
 ///
 /// # Dev-dependency seam
 ///
-/// As a regular dependency the crate is still linked in production. To drop
-/// that coupling too, put it under `[dev-dependencies]`. A dev-dependency
-/// is in the extern prelude only when building tests, so a plain
-/// `shadow_point::invoke!` path in a production build fails to resolve
-/// (`E0433`) — the invocation path is resolved before the macro expands and
-/// strips its `cfg(test)` body. Hide the path in a local `macro_rules!`
-/// seam:
+/// To keep `shadow-point` out of production dependencies, put it under
+/// `[dev-dependencies]` and add `#[cfg(test)]` to the `define_sp!`
+/// declaration and each direct `invoke!` call. The compiler resolves the
+/// macro path before expanding it, so an ungated call fails to resolve
+/// the dev-dependency in a production build.
+///
+/// For many call sites, a local macro can carry the attribute:
 ///
 /// ```rust,no_run
 /// // src/seam.rs — plain macro_rules; nothing here depends on the crate
@@ -51,20 +52,14 @@
 /// mod seam;
 /// ```
 ///
-/// Call sites then drop the crate path entirely:
-/// `sp_invoke!(map_sp, before_insert(&key))`. In production the seam
-/// expands to a stripped statement, so the crate is never resolved; in
-/// tests it dispatches. Gating each call site with its own `#[cfg(test)]`
-/// also works and needs no seam file, but the attribute is then repeated
-/// per call. `define_sp!` needs no seam: the caller already gates it with
-/// `#[cfg(test)]`. Check the seam holds with `cargo build` (must compile
-/// while the dev-dependency is unresolvable) and `cargo test` (must
-/// dispatch to the real hooks).
+/// Call it as `sp_invoke!(map_sp, before_insert(&key));`. Check both builds
+/// with `cargo build` and `cargo test`.
 ///
-/// A seam can carry the whole fault-injection block, not just the crate
-/// path, keeping its `#[cfg(test)]` out of production call sites. The hook
-/// declares the flag as its last argument; the macro creates it, dispatches,
-/// and runs the block the call site supplies:
+/// # Fault injection
+///
+/// A hook can set a test-only flag that the instrumented function checks.
+/// For repeated use, declare `inject: &Cell<bool>` as the last hook argument
+/// and let a local macro manage the flag:
 ///
 /// ```rust,no_run
 /// struct Full;
@@ -88,21 +83,14 @@
 /// }
 /// ```
 ///
-/// A block that produces a value is rejected: the injection path must
-/// return, panic, abort, or fall through on purpose.
-///
 /// # Threads and async
 ///
-/// Dispatch is per-thread: every worker that fires a hook must install the
-/// sync point on its own thread first. A worker that installs nothing
-/// silently no-ops. TLS follows the OS thread, not the task: a future resumed
-/// on another worker after an `.await` fires into that thread's install
-/// (usually none). Keep the instrumented section await-free, or run it under
-/// `spawn_blocking` and install inside that closure. `TokioAsyncGate` waits
-/// on fire milestones without parking a `current_thread` executor.
-/// `TokioAsyncGate::wait_at_least` has no timeout by design: await only a
-/// count the scenario is guaranteed to reach; a missed threshold hangs until
-/// the CI job timeout, unlike `Gate::must_wait`.
+/// Each firing thread needs its own guard. A thread without a guard runs
+/// no hook closures. Async tasks on the same thread share its install, and
+/// a task that resumes on a different thread uses that thread's install.
+/// With Tokio, you can run the instrumented code in `spawn_blocking` and
+/// install the guard inside that closure. The `tokio-async` feature provides
+/// `TokioAsyncGate` for observing fires from the async test body.
 #[macro_export]
 macro_rules! invoke {
     ($module:path, $func:ident ( $($args:expr),* $(,)? )) => {
@@ -117,10 +105,12 @@ macro_rules! invoke {
 }
 
 // --- trace_enabled ---
-/// Check whether sync-point tracing is enabled via the `SP_TRACE` environment
-/// variable. When set, every hook fire prints its name and zero-based call
-/// index (the same value [`current_fire`] reports) to stderr — useful for
-/// discovering expected sequences and call counts.
+/// Return whether hook tracing is enabled.
+///
+/// Checks for `SP_TRACE` once per process on the first call. Any value,
+/// including `0`, enables tracing. Each dispatched fire prints its hook
+/// name, the same zero-based index as [`current_fire`], and the thread
+/// name to stderr.
 pub fn trace_enabled() -> bool {
     use std::sync::atomic::{AtomicBool, Ordering};
     // The environment is process-global, so the answer is computed once and
@@ -133,38 +123,26 @@ pub fn trace_enabled() -> bool {
 
 // --- Gate ---
 
-/// A simple boolean gate for coordinating threads in concurrent tests.
+/// A shared flag for coordinating threads in a test.
 ///
-/// Threads block in [`wait`](Self::wait) (or
-/// [`must_wait`](Self::must_wait)) until another thread calls
-/// [`set`](Self::set). Reusable: [`clear`](Self::clear) arms it for the
-/// next wait.
+/// [`set`](Self::set) raises the flag and wakes waiting threads. Later waits
+/// return immediately while the flag stays set. If you call
+/// [`clear`](Self::clear) before a woken waiter checks the flag, that waiter
+/// can miss the signal. Before reusing a gate, make sure the previous waiters
+/// have observed it. A poisoned lock, such as a panicking waiter, is
+/// recovered.
 ///
-/// # Completion, not just consumption
+/// # Where to set and wait
 ///
-/// A private `sequence` orders when entries are *consumed*; the step closure
-/// may still be running and may still hold production locks. A gate waits
-/// for a step to actually finish: set it at the end of the step and wait on
-/// it where the next action must not start. Waits belong in the worker body
-/// after `invoke!`, or in a private dispatch closure with a budget; a blocked
-/// dispatch blocks the worker inside the instrumented function, holding its
-/// production locks.
+/// Call `set()` from a hook to signal that execution reached that point.
+/// Call it after the instrumented function returns if the next worker needs
+/// that function to finish and release its locks.
 ///
-/// Inside a private dispatch closure that waits, use
-/// [`must_wait`](Self::must_wait), never [`wait`](Self::wait): a missed
-/// [`set`](Self::set) must fail with a diagnostic rather than hang the
-/// suite. [`wait`](Self::wait) belongs in the test body.
-/// `wait_timeout`/`must_wait` accept any duration, zero included: zero
-/// inspects the flag without waiting, and
-/// `must_wait(Duration::ZERO)` fails the test at once when the gate is
-/// unset. The budget is a hang detector, not a timing assumption: a correct
-/// test waits on an event its scenario guarantees, so load delays the wait
-/// but never fails it — a timeout means a missing release, a test bug. Pick
-/// it per test (a local constant), generous enough to never fire on a
-/// correct run.
-///
-/// The gate is panic-safe: a poisoned lock (a panicking waiter) is
-/// transparently recovered via [`into_inner`](std::sync::PoisonError::into_inner).
+/// Wait in the worker body. To deliberately pause inside a hook, use
+/// [`must_wait`](Self::must_wait) with a timeout and make sure the thread
+/// that sets the gate can proceed while the hook holds any locks. Choose a
+/// budget that allows for scheduling delays on a busy machine. Gate waits
+/// block the OS thread, so keep them off the async executor.
 #[derive(Debug, Default)]
 pub struct Gate {
     flag: std::sync::Mutex<bool>,
@@ -184,15 +162,14 @@ impl Gate {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
-    /// Set the gate, waking every thread blocked in
-    /// [`wait`](Self::wait) / [`wait_timeout`](Self::wait_timeout).
+    /// Set the flag and wake all waiting threads.
     pub fn set(&self) {
         let mut flag = self.lock();
         *flag = true;
         self.cv.notify_all();
     }
 
-    /// Clear the gate so a subsequent [`wait`](Self::wait) blocks again.
+    /// Clear the flag so subsequent waits need another [`set`](Self::set).
     pub fn clear(&self) {
         *self.lock() = false;
     }
@@ -203,9 +180,8 @@ impl Gate {
         *self.lock()
     }
 
-    /// Block until the gate is set. May hang forever if the gate is never
-    /// set — prefer [`must_wait`](Self::must_wait) where a hang would be
-    /// indistinguishable from a test bug.
+    /// Block until the flag is set, potentially forever. Use
+    /// [`must_wait`](Self::must_wait) to fail the test after a timeout.
     pub fn wait(&self) {
         let flag = self.lock();
         drop(
@@ -215,12 +191,11 @@ impl Gate {
         );
     }
 
-    /// Block until the gate is set or `timeout` elapses. Returns `true` if
-    /// the gate was set. Spurious condvar wakeups do not terminate the wait
-    /// early: the flag is re-checked by the predicate. The budget starts
-    /// once the flag lock is held (`Condvar::wait_timeout_while`
-    /// semantics), so the call may outlast `timeout` by the lock-acquisition
-    /// time.
+    /// Wait up to `timeout` for the flag and return whether it was observed set.
+    ///
+    /// A zero duration checks the flag without waiting for a signal. The
+    /// budget starts after acquiring the flag lock, and the wait must
+    /// reacquire it before returning.
     pub fn wait_timeout(&self, timeout: std::time::Duration) -> bool {
         let flag = self.lock();
         let (flag, _) = self
@@ -230,14 +205,11 @@ impl Gate {
         *flag
     }
 
-    /// Block until the gate is set, panicking with a timeout diagnostic if
-    /// `timeout` elapses first. Prefer over [`wait`](Self::wait) inside
-    /// private sequence-step closures: a missed [`set`](Self::set) fails the
-    /// test with a message instead of hanging it.
+    /// Like [`wait_timeout`](Self::wait_timeout), but panics on timeout.
     ///
     /// # Panics
     ///
-    /// With `shadow-point: gate wait timed out after {timeout:?}`.
+    /// Panics if the flag is still unset when the wait times out.
     pub fn must_wait(&self, timeout: std::time::Duration) {
         assert!(
             self.wait_timeout(timeout),
@@ -248,21 +220,18 @@ impl Gate {
 
 // --- TokioAsyncGate (feature = "tokio-async") ---
 
-/// Non-parking async milestone counter for tests whose instrumented code
-/// runs on a tokio `current_thread` runtime.
+/// A counter an async test can wait on without blocking the executor thread.
 ///
-/// This is the async half of the [`Gate`] contract and complements it, it
-/// does not replace it: [`Gate`] is a level-triggered boolean rendezvous
-/// for *synchronous* hook choreography (it parks the OS thread — fatal on
-/// a single-thread executor, which must not lose its only thread), while
-/// `TokioAsyncGate` is a monotonic fire-counter that the async test body waits
-/// on cooperatively.
+/// Call [`fire`](Self::fire) from a hook and await
+/// [`wait_at_least(n)`](Self::wait_at_least) in the test body. The count is
+/// shared across clones and each call to `fire()` adds one.
 ///
-/// Contract: call [`fire`](Self::fire) from hook closures (non-blocking,
-/// safe mid-dispatch on the executor thread); await
-/// [`wait_at_least`](Self::wait_at_least) from the test body. Only pulls
-/// `tokio` in when the `tokio-async` feature is enabled — default builds resolve
-/// neither tokio nor this type.
+/// The gate can cross threads. Guards stay on their installing thread, so
+/// tasks on the same thread share its install, including on Tokio's
+/// `current_thread` runtime. With `spawn_blocking`, install the guard in
+/// the blocking worker and pass it a clone of the gate.
+///
+/// Available with the `tokio-async` feature.
 #[cfg(feature = "tokio-async")]
 #[derive(Clone, Debug, Default)]
 pub struct TokioAsyncGate(std::sync::Arc<Inner>);
@@ -282,9 +251,8 @@ impl TokioAsyncGate {
         Self::default()
     }
 
-    /// Increment the milestone count and wake all registered waiters.
-    /// Non-blocking — designed to be called from a hook closure running on
-    /// the executor thread.
+    /// Increment the count and wake all registered waiters. The count wraps
+    /// on `usize` overflow.
     pub fn fire(&self) {
         use std::sync::atomic::Ordering::SeqCst;
         self.0.count.fetch_add(1, SeqCst);
@@ -298,21 +266,16 @@ impl TokioAsyncGate {
         self.0.count.load(SeqCst)
     }
 
-    /// Await until `count >= n`.
+    /// Wait until [`count()`](Self::count) reaches or exceeds `n`.
     ///
-    /// Registers the `Notify` wait slot (`enable()`) BEFORE reading the
-    /// counter: a `fire()` racing into that window still wakes this waiter
-    /// instead of losing the wakeup (the loop re-checks after waking).
-    ///
-    /// Each fire wakes every registered waiter, including ones whose
-    /// threshold is not reached yet: they re-check and sleep again.
-    ///
-    /// Hangs if fewer than `n` fires ever occur (no timeout by design —
-    /// CI job timeouts own that case); `count` wraps on usize overflow.
+    /// Returns immediately if the count is already high enough. The wait
+    /// has no timeout and stays pending if the count never reaches `n`.
     pub async fn wait_at_least(&self, n: usize) {
         loop {
             let w = self.0.woke.notified();
             tokio::pin!(w);
+            // Register before checking the count so a concurrent fire cannot
+            // land between the check and registration and miss this waiter.
             w.as_mut().enable();
             if self.count() >= n {
                 return;
@@ -324,18 +287,12 @@ impl TokioAsyncGate {
 
 // --- Fire info ---
 
-/// Metadata about the hook fire currently being dispatched on this thread.
-///
-/// Returned by [`current_fire`] while a hook closure runs (fire-once, a
-/// sequence step, or an `every` closure); `None` outside of any dispatch.
+/// The hook name and fire index returned by [`current_fire`].
 #[derive(Clone, Copy, Debug)]
 pub struct FireInfo {
     /// Name of the hook being dispatched.
     pub hook: &'static str,
-    /// Zero-based index of this fire on this hook, counted per guard (and
-    /// therefore per firing thread). The closure runs on the firing
-    /// thread, so `std::thread::current()` is the thread info — no fields
-    /// for it.
+    /// Zero-based fire index, counted separately for each hook on each guard.
     pub index: usize,
 }
 
@@ -347,9 +304,10 @@ thread_local! {
         std::cell::Cell::new(None);
 }
 
-/// Metadata about the hook fire currently being dispatched on this thread,
-/// or `None` outside of a hook dispatch (e.g. in the main thread before any
-/// hook fired, or after a dispatch finished).
+/// Return the current hook's [`FireInfo`] on this thread.
+///
+/// Available in `every` and one-shot closures, sequence steps, and `when`
+/// predicates. Returns `None` outside dispatch.
 #[must_use]
 pub fn current_fire() -> Option<FireInfo> {
     CURRENT_FIRE.with(std::cell::Cell::get)
@@ -495,124 +453,88 @@ pub fn sequence_changed_panic(site: &'static std::panic::Location<'static>) -> !
 
 // --- define_sp! macro ---
 
-/// Generate a sync-point module from a hook list.
+/// Generate a module containing a set of hooks.
 ///
-/// `define_sp! { $vis mod $name { hook(args), ... } }` emits a module with
-/// fixed names: one constructor (`guard`), a private `Guard`, a hook-identifier
-/// constant per hook, and the hidden dispatch machinery. Several sync
-/// points with distinct module names can share a file directly.
-///
-/// # Surface
-///
-/// | Item | Role |
-/// |---|---|
-/// | `guard(value)` | install on this thread, returns `Guard<T>` |
-/// | `Guard<T>` | `Deref`, fire-once/`sequence`/`every`/`fires`/`verify`, `!Send` |
-/// | `Hook` | hook-identifier type; one constant per hook (`<hook>: Hook`) |
+/// The module provides `guard(value)` to install a `Guard<T>` on the
+/// current thread. Each declared hook gets a registration method on the
+/// guard and a constant of type `Hook` for count assertions. Use distinct
+/// module names to declare several sets of hooks in the same file.
 ///
 /// # Example
 ///
-/// `no_run`: the example type-checks but is not executed — `invoke!` is
-/// `#[cfg(test)]`-only and expands to nothing in a doctest, so the fires
-/// would not happen and `verify()` would fail. See
-/// `examples/register_private.rs` for a runnable version.
+/// This snippet shows a hook declaration, registration, and call site.
+/// Dispatch is disabled in doctests. Run the full register example with
+/// `cargo test --example register_private` in this crate's repository.
 ///
 /// ```rust,no_run
 /// shadow_point::define_sp! {
-///     pub mod array_sp {
-///         entry_before_latch(path: &str, found_idx: Option<usize>),
-///         before_drain_latch(),
+///     mod register_sp {
+///         before_store(value: u32),
 ///     }
 /// }
 ///
-/// let g = array_sp::guard(vec![1, 2, 3]);
-/// g.entry_before_latch(|a, path, idx| {
-///     assert_eq!(a.len(), 3);
-///     assert_eq!(path, "root");
-///     assert_eq!(idx, Some(0));
-/// }).fires(2);
-/// g.before_drain_latch(|a| { assert_eq!(a.len(), 3); });
-///
-/// shadow_point::invoke!(array_sp, entry_before_latch("root", Some(0)));
-/// shadow_point::invoke!(array_sp, entry_before_latch("root", Some(0)));
-/// shadow_point::invoke!(array_sp, before_drain_latch());
-/// g.verify();
+/// let g = register_sp::guard(());
+/// g.before_store(|_, value| assert_eq!(value, 7));
+/// shadow_point::invoke!(register_sp, before_store(7));
 /// ```
 ///
 /// # Registration
 ///
-/// - one-shot: `g.<hook>(f)` — the hook must fire exactly once; the closure
-///   runs at most once, on the fire whose per-hook counter was 0 and whose
-///   sequence fell through to fire-once. Chain `.fires(n)` for a different
-///   count; both `fires` forms return the registration handle (`&Guard`).
-/// - ordered: `g.sequence(|s| { s.a(f).b(g); })` —
-///   entries consumed in order; a gated step is `s.when(pred).<hook>(f)`.
-///   A second `sequence` call replaces the whole queue. Cross-thread order
-///   comes from [`Gate`] waits in the worker bodies, after `invoke!`; a
-///   worker's `sequence` orders that worker's own protocol.
-/// - every fire: `g.every(|e| { e.a(f); })` — runs on every non-suppressed
-///   fire. A second `every` call replaces the whole registration.
-/// - count only: `g.fires(<hook>, n)` — no closure.
+/// - `g.a(f)` registers a one-shot closure and expects one fire by default.
+///   Use `g.a(f).fires(n)` to change the expected count.
+/// - `g.sequence(|s| { s.a(f).b(h); })` requires both steps in order.
+///   Use `s.when(pred).a(f)` for a conditional step within the sequence.
+/// - `g.every(|e| { e.a(f); })` registers a closure for every fire of `a`.
+/// - `g.fires(my_sp::a, n)` asserts the count without registering a closure.
 ///
-/// Closure bounds: a fire-once or sequence closure is
-/// `FnOnce(&T, args…) + 'static`; an `every` closure is
-/// `Fn(&T, args…) + 'static`; a `when` predicate is
-/// `Fn(args…) -> bool + 'static`. The guard is single-threaded, so closures
-/// may capture `Rc` and other `!Send` values; a captured borrow still fails
-/// the `'static` bound.
+/// On each fire, the guard increments the hook's count and runs its
+/// `every` closure first. Then it checks the sequence:
 ///
-/// A `when` predicate is evaluated on every matching fire, before the step; it
-/// must be a pure check. Calling `sequence` or `verify` on the same guard from
-/// it panics with a `shadow-point:` diagnostic naming the guard's install
-/// site. The diagnostic covers only `sequence`/`verify`; `fires`, `every`, and
-/// fire-once registration from a predicate are not checked.
+/// - If the first step matches the hook, that step runs. For a `when` step,
+///   the predicate must return `true`; otherwise the step stays pending.
+/// - If the hook matches a later step but not the first, dispatch panics.
+/// - If no pending step matches, the one-shot closure can run, but only
+///   on the hook's first fire. A matching first step takes precedence
+///   even if its predicate returns `false`. The one-shot closure then
+///   cannot run on later fires.
 ///
-/// Every closure that dispatch calls runs on the caller's stack inside the
-/// instrumented function: `every`, fire-once, `when` predicates, and sequence
-/// steps. A blocking wait inside a dispatch closure is legal choreography: the
-/// dispatcher never waits on another thread (out-of-order fires panic), so a
-/// gated freeze is deliberate. The wait is safe only when the thread that
-/// releases it needs nothing the blocked frame holds. The frame still owns the
-/// instrumented function's locks; [`Gate::must_wait`] with a budget bounds a
-/// mistake to a failing test, it does not remove the class. Record traces and
-/// set gates in dispatch closures; wait in the worker body after `invoke!` or
-/// in a private step with a local budget.
+/// A hook called from within a callback on the same guard is suppressed
+/// before counting. Each `sequence` or `every` call replaces its previous
+/// registration. Both `fires` forms return `&Guard` for chaining.
+///
+/// # Callbacks
+///
+/// The guarded value, hook closures, and predicates must be `'static`.
+/// They can hold owned `!Send` values such as an `Rc`. One-shot and sequence
+/// closures use `FnOnce(&T, args…)`, and `every` uses `Fn(&T, args…)`.
+///
+/// A `when` predicate takes the hook arguments (`Fn(args…) -> bool`).
+/// Keep it free of side effects. It runs only when the matching step is
+/// first in the queue. Calling `sequence` or `verify` on the same guard
+/// from the predicate panics; other registrations from it are allowed but
+/// not checked.
+///
+/// Callbacks run inside the instrumented function, which may still hold
+/// locks. Record events and signal other threads from callbacks. See
+/// [`Gate`] for where to wait.
 ///
 /// # Reserved hook names
 ///
-/// `sequence`, `every`, `fires`, `verify`, `guard`, `with_dyn`, and `when`
-/// collide with the fixed public surface; `define_sp!` rejects them with a
-/// `compile_error!` naming the hook; the raw forms (`r#sequence`, …) get
-/// the same diagnostic. Any other identifier — including `value`, `calls`,
-/// `expected`, `state`, `new`, `hook`, `f`, `NAMES`, `__SP_NAMES`,
-/// `__sp_state`, `__sp_value`, `__sp_fixed` — is legal:
-/// fixed fields and functions live apart from the generated ones in a
-/// private submodule, and the fixed and per-hook fields sit in separate
-/// structs, so none of them can collide with a hook name. (Keywords such as
-/// `loop` are not identifiers; a raw identifier like `r#type` works.)
+/// The names `sequence`, `every`, `fires`, `verify`, `guard`, `with_dyn`,
+/// and `when` are reserved. This also applies to their raw forms, such as
+/// `r#sequence`.
 ///
 /// # Hook arguments
 ///
-/// Arguments are passed by value through dispatch and must be `Copy`:
-/// declare a reference (`key: &K`) or a raw pointer (`root: *const ()`) when
-/// the call site must keep the value. A non-`Copy` argument is rejected at
-/// the declaration. The closure signature is `|&T, args…|`.
+/// Hook arguments must be `Copy`. Use a shared reference, such as
+/// `key: &K`, to pass a non-`Copy` value without moving it. Hook callbacks
+/// receive the guarded reference `&T` followed by the declared arguments.
 ///
 /// # Threads
 ///
-/// Dispatch is per-thread: every worker that fires a hook must install the
-/// sync point on its own thread first — `guard(value)` per worker. `Guard`
-/// is `!Send` — drop it on the thread that created it. The state and the
-/// dispatch closures never leave that thread, so `T` need not be
-/// `Send`/`Sync` and the closures need not be `Send`. See the README for the
-/// full ownership and panic/drop contract.
-///
-/// A multithreaded test gives each worker its own private guard and orders
-/// that worker's protocol with `sequence`, while [`Gate`] choreographs the
-/// workers against each other. Fires from threads without an install are
-/// no-ops, so one worker's sequence never waits on another thread.
-///
-/// Moving a guard across threads is a compile error, not a documented trap:
+/// Install a guard in each worker whose fires you want to observe. Counts
+/// and sequences are per guard. Use [`Gate`] to order actions across
+/// threads. A guard is `!Send` and must stay on the thread that created it.
 ///
 /// ```compile_fail
 /// shadow_point::define_sp! {
@@ -632,9 +554,9 @@ macro_rules! define_sp {
         }
     ) => {
         #[doc = concat!(
-            "Sync point `", stringify!($name), "`: generated by `define_sp!`. \
-             Constructor `guard`, a private `Guard`, a hook constant \
-             per declared hook. See the crate README for the full contract."
+            "Hooks for `", stringify!($name), "`. Call `guard(value)` to install \
+             them on the current thread. See `Guard` for registration and \
+             use the hook constants to assert counts."
         )]
         #[allow(non_camel_case_types, non_upper_case_globals, dead_code)]
         $vis mod $name {
@@ -685,9 +607,8 @@ macro_rules! define_sp {
 
             // ── Hook identifiers ─────────────────────────────────────
 
-            /// Identifiers for this sync point's hooks, one variant per
-            /// declared hook. The type of the module's hook constants and
-            /// the argument of `fires`.
+            /// Hook identifiers for `Guard::fires`. Each declared hook has
+            /// a corresponding constant in this module.
             #[repr(usize)]
             #[derive(Debug, Clone, Copy, PartialEq, Eq)]
             #[allow(non_camel_case_types)]
@@ -838,16 +759,9 @@ macro_rules! define_sp {
                     )+
 
                     /// Start a predicate-gated step: `s.when(pred).<hook>(f)`.
-                    /// The predicate is stored untyped here; each `.<hook>`
-                    /// on the returned handle adds the bound for that hook's
-                    /// arguments, so a single-hook predicate need only
-                    /// satisfy its own signature.
-                    ///
-                    /// The predicate runs before the step on every matching
-                    /// fire and must be a pure check; the step closure runs
-                    /// after the predicate returns `true`. Reentry and blocking
-                    /// rules live in the `define_sp!` rustdoc
-                    /// (`Registration`).
+                    /// The predicate runs on matching fires while this step
+                    /// is first in the queue. The step runs once, when the
+                    /// predicate returns `true`.
                     pub fn when<P>(&mut self, pred: P) -> When<'_, T, P> {
                         When { seq: self, pred }
                     }
@@ -861,10 +775,8 @@ macro_rules! define_sp {
 
                 impl<'a, T: 'static, P> When<'a, T, P> {
                     $(
-                        /// Push a predicate-gated sequence entry for this hook.
-                        /// The bound on `P` is applied here, at hook
-                        /// selection, so it covers only this hook's argument
-                        /// signature.
+                        /// Add a step that runs when this hook's arguments
+                        /// satisfy the predicate.
                         pub fn $method(
                             self,
                             f: impl FnOnce(&T $( , $arg_ty)*) + 'static,
@@ -1297,19 +1209,25 @@ macro_rules! define_sp {
 
                 // ── Guard ────────────────────────────────────────────
 
-                /// The sync-point guard. Derefs to the guarded
-                /// value; drop restores the TLS install and the last owner
-                /// asserts counts and sequence. `!Send`: drop it on the
-                /// thread that created it.
-                /// Nested guards of the same sync point save and restore the
-                /// TLS install, so drop them in reverse order. Dropping an
-                /// outer guard first detaches the inner one: the inner guard's
-                /// fires become no-ops, so any count it still expects fails
+                /// Owns the guarded value and its hook registrations.
+                /// Dereferences to the value. The guard stays on the thread
+                /// that created it (`!Send`).
+                ///
+                /// # Drop
+                ///
+                /// Dropping the guard restores the previous installation.
+                /// Counts and sequence steps are checked before the guarded
+                /// value is dropped, once nothing is using this installation.
+                /// If a drop-time check panics or the thread is already
+                /// unwinding, the guarded value's destructor is skipped.
+                ///
+                /// Drop nested guards of the same module in reverse order.
+                /// Dropping the outer guard first detaches the inner guard:
+                /// its fires become no-ops, so counts it still expects fail
                 /// at its drop. The inner guard's drop then restores the
-                /// *outer* install, leaving the outer sync point attached
-                /// with no guard alive — its verdict runs only when that
-                /// install is replaced or the thread ends, beyond the
-                /// test's control.
+                /// outer installation with no guard alive, and the outer's
+                /// verdict runs only when that slot is replaced or the
+                /// thread ends.
                 #[clippy::has_significant_drop]
                 #[must_use]
                 pub struct Guard<T: 'static> {
@@ -1323,8 +1241,12 @@ macro_rules! define_sp {
 
                 impl<T: 'static> Guard<T> {
                     $(
-                        /// Register a fire-once closure for this hook; chain
-                        /// `.fires(n)` for a different count.
+                        /// Register a closure for the first fire of this hook
+                        /// when no sequence step expects it.
+                        ///
+                        /// Expects one fire by default. Chain `.fires(n)` for
+                        /// a different count. Registering again replaces the
+                        /// closure without resetting the count or expectation.
                         pub fn $method(
                             &self,
                             f: impl FnOnce(&T $( , $arg_ty)*) + 'static,
@@ -1334,28 +1256,41 @@ macro_rules! define_sp {
                         }
                     )+
 
-                    /// Register an ordered sequence of hook fires.
+                    /// Replace the required sequence of hook fires on this guard.
+                    ///
+                    /// For example, `g.sequence(|s| { s.a(f).b(h); })` requires
+                    /// `a` before `b`. Use `s.when(pred).a(f)` to run the step
+                    /// only on a fire whose arguments pass `pred`. Every step
+                    /// must be consumed.
                     pub fn sequence(&self, f: impl FnOnce(&mut Seq<T>)) {
                         build_sequence(guard_state(self), f);
                     }
 
-                    /// Register closures that fire on every invocation.
+                    /// Replace the closures that run on every fire, before
+                    /// sequence or one-shot dispatch.
+                    ///
+                    /// For example, `g.every(|e| { e.a(f); })` runs `f`
+                    /// on each fire of `a` on this guard.
                     pub fn every(&self, f: impl FnOnce(&mut Every<T>)) {
                         set_every(guard_state(self), f);
                     }
 
-                    /// Assert that `hook` fires exactly `n` times before drop.
+                    /// Expect exactly `n` fires of `hook` on this guard.
+                    ///
+                    /// Counts fires regardless of how many closures run.
+                    /// Use `n = 0` to require that the hook never fires.
+                    /// Returns the guard for chaining.
                     pub fn fires(&self, hook: Hook, n: usize) -> &Self {
                         set_expected(guard_state(self), hook, n);
                         self
                     }
 
-                    /// Run the drop assertions now, at the caller's location.
+                    /// Check expected counts and require an empty sequence now.
                     ///
-                    /// On failure the state is marked reported: drop then
-                    /// skips the remaining assertions and, on the unwind path,
-                    /// the guarded value's destructor, so this call owns the
-                    /// diagnostic.
+                    /// A successful check leaves the guard active. If the
+                    /// check panics, drop skips its own checks. If the
+                    /// guard is dropped while unwinding, it also skips the
+                    /// guarded value's destructor.
                     #[track_caller]
                     pub fn verify(&self) {
                         assert_fires(guard_state(self), false);
@@ -1386,7 +1321,7 @@ macro_rules! define_sp {
                 // Constructors live here, not in the public module: the
                 // parameter `value` would otherwise collide with a hook
                 // constant named `value` in the module's value namespace.
-                /// Install a private guard driving this sync point for `value`.
+                /// Install this module's hooks for `value` on the current thread.
                 #[track_caller]
                 pub fn guard<T: 'static>(value: T) -> Guard<T> {
                     let owner = ::std::rc::Rc::new(new_owner(new_state(
