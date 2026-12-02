@@ -80,19 +80,19 @@ assert absence, or split tests that cover different branches.
   closures and `when` predicates no longer require `Send`, and `every` no
   longer requires `Send + Sync`. `Rc`/`RefCell` state and captures are
   legal; a captured borrow still fails the `'static` bound.
-- **One guard per firing thread; no central shared handle.** `Shared<T>`
-  with its full registration (`sequence`, `every`, `fires`, `verify`),
-  `shared()`, and the attach path are removed: a central `sequence` parked
-  a worker inside the instrumented function, holding its production locks
-  — the lock the head's thread could need to arrive, a mutual deadlock
-  until the park timeout. Multithreaded tests give each worker its own
-  private guard; cross-thread order comes from `Gate` waits in the worker
-  bodies after `invoke!`. Dispatch closures run on the worker's stack
-  inside the instrumented function, holding its locks: they record traces
-  and set gates. A deliberate freeze — a private dispatch wait with a local
-  budget — is legitimate choreography only when the thread that releases
-  it needs nothing the blocked frame holds; the budget bounds a mistake
-  to a failing test rather than removing the deadlock class.
+- **One guard per firing thread; no central shared handle.** The 0.4.x
+  shared mode (`install_shared`, `XSharedSp`) is removed: a central
+  `sequence` parked a worker inside the instrumented function, holding its
+  production locks — the lock the head's thread could need to arrive, a
+  mutual deadlock until the park timeout. Multithreaded tests give each
+  worker its own private guard; cross-thread order comes from `Gate` waits
+  in the worker bodies after `invoke!`. Dispatch closures run on the
+  worker's stack inside the instrumented function, holding its locks: they
+  record traces and set gates. A deliberate freeze — a private dispatch
+  wait with a local budget — is legitimate choreography only when the
+  thread that releases it needs nothing the blocked frame holds; the budget
+  bounds a mistake to a failing test rather than removing the deadlock
+  class.
 - `invoke!` takes the module path (`invoke!(name, hook(args))`) and expands to
   a block expression, so it works in expression position (closure body, block
   tail, `let` initializer) in both test and production builds.
@@ -146,8 +146,7 @@ assert absence, or split tests that cover different branches.
 
 ### Removed
 - Shared installations: 0.4.x `install_shared(value)` and
-  `shared.install()` (`XSharedSp<T>`, `XSharedGuard<T>`); the 0.5.0
-  module's `shared(value)`, `Shared<T>`, and `shared.guard()`.
+  `shared.install()` (`XSharedSp<T>`, `XSharedGuard<T>`).
 - The shared-park dispatch arm, the sequence condvar,
   `park_timeout()`, `SP_PARK_TIMEOUT_MS`, and the timeout cache/resolver with
   their tests (`tests/park_timeout_env.rs`, the resolver unit tests, the
