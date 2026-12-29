@@ -297,7 +297,7 @@ pub struct FireInfo {
 }
 
 // `const {}` would be the idiomatic modern form, but inline const blocks
-// are experimental until 1.79 and the crate targets MSRV 1.65.
+// are experimental until 1.79 and the crate targets MSRV 1.61.
 thread_local! {
     #[allow(clippy::missing_const_for_thread_local)]
     static CURRENT_FIRE: std::cell::Cell<Option<FireInfo>> =
@@ -1000,7 +1000,10 @@ macro_rules! define_sp {
                         report_mismatch(st, unwinding, &message, || panic!("{message}"));
                     }
                     for (i, expected) in st.0.__sp_expected.iter().enumerate() {
-                        let Some(expected) = expected.get() else { continue };
+                        let expected = match expected.get() {
+                            Some(expected) => expected,
+                            None => continue,
+                        };
                         let actual = st.0.__sp_calls[i].get();
                         if actual == expected {
                             continue;
@@ -1038,8 +1041,9 @@ macro_rules! define_sp {
                         fn $method(&self $( , $arg: $arg_ty)*) {
                             let st = owner_state(self);
                             let addr = st as *const State<T> as *const ();
-                            let Some(_e) = $crate::ExecSink::try_enter(addr) else {
-                                return;
+                            let _e = match $crate::ExecSink::try_enter(addr) {
+                                Some(entered) => entered,
+                                None => return,
                             };
                             let h = Hook::$method;
                             let idx = bump_call(st, h);

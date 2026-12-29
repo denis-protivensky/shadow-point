@@ -8,7 +8,7 @@
 //! The suite existed as zero tests before the cross-thread rework; the
 //! behavior here is the contract the rework must preserve.
 
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 mod single {
     shadow_point::define_sp! {
@@ -165,18 +165,32 @@ fn panic_message(r: &std::thread::Result<()>) -> &str {
     }
 }
 
+static PANIC_HOOK_SERIAL: AtomicBool = AtomicBool::new(false);
+
+struct PanicHookGuard;
+
+impl Drop for PanicHookGuard {
+    fn drop(&mut self) {
+        PANIC_HOOK_SERIAL.store(false, Ordering::Release);
+    }
+}
+
 /// Serializes tests that replace the process-wide panic hook: a concurrent
 /// `set_hook` would steal the other test's hook.
-fn panic_hook_guard() -> std::sync::MutexGuard<'static, ()> {
-    static LOCK: Mutex<()> = Mutex::new(());
-    LOCK.lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
+fn panic_hook_guard() -> PanicHookGuard {
+    while PANIC_HOOK_SERIAL
+        .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
+        .is_err()
+    {
+        std::thread::yield_now();
+    }
+    PanicHookGuard
 }
 
 /// Probe for tests that install a process-wide panic hook which re-enters the
 /// guard's `sequence`. The hook runs on the panicking thread, so the state is
 /// a thread-local.
-#[allow(clippy::missing_const_for_thread_local)] // MSRV 1.65: no inline const.
+#[allow(clippy::missing_const_for_thread_local)] // MSRV 1.61: no inline const.
 mod hook_probe {
     use super::single;
     use std::cell::{Cell, RefCell};

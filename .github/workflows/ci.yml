@@ -14,10 +14,10 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        rust: [stable, "1.65"]
+        rust: [stable, "1.61"]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      # The committed Cargo.lock pins tokio 1.21.2; without the lock, 1.65
+      # The committed Cargo.lock pins tokio 1.21.2; without the lock, 1.61
       # would resolve a transitive dep that needs a newer rustc.
       - uses: dtolnay/rust-toolchain@02cb101ec7c40f2c49e1d9714d64511d8e1b74de # master
         with:

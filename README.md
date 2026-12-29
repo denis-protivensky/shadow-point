@@ -338,11 +338,12 @@ and `fires`.
 
 ## Compatibility
 
-MSRV is Rust 1.65 (edition 2021). The crate has no default dependencies.
+MSRV is Rust 1.61 (edition 2021). The crate has no default dependencies.
 Behind the non-default `tokio-async` feature, optional `tokio` (default
 features off, `sync` only, ≥ 1.21) is added. Default builds never resolve
-tokio. On Rust 1.65–1.69 pin `tokio` to ≤ 1.38: 1.39 requires Rust 1.70. The
-full public API is documented at <https://docs.rs/shadow-point>.
+tokio. The repository lockfile pins `tokio` 1.21.2, which supports Rust 1.61;
+a fresh resolution may select a newer `tokio` with a higher MSRV. The full
+public API is documented at <https://docs.rs/shadow-point>.
 
 ## Debugging
 

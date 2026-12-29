@@ -1,8 +1,8 @@
 [package]
 name = "shadow-point"
-version = "0.5.0"
+version = "0.5.1"
 edition = "2021"
-rust-version = "1.65"
+rust-version = "1.61"
 description = "Deterministic testing of concurrent Rust code — hooks at linearization points, one private guard per firing thread"
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/denis-protivensky/shadow-point"
@@ -17,7 +17,7 @@ exclude = ["ci", "api-fixture"]
 # and dropping `macros` also drops the `tokio-macros` -> `quote`/`syn` chain
 # that raised the feature's MSRV. dev-deps take `rt` only (no `macros`): the
 # test uses `Builder`/`spawn`/`await`, never `#[tokio::test]` or `join!`, so
-# the proc-macro chain stays out of the test graph. 1.65 builds still need
+# the proc-macro chain stays out of the test graph. 1.61 builds still need
 # tokio pinned in the lockfile (`cargo update -p tokio --precise 1.21.2`);
 # see README's Compatibility section for version floors.
 tokio = { version = "1.21", optional = true, default-features = false, features = ["sync"] }
