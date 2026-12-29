@@ -167,6 +167,7 @@ fn panic_message(r: &std::thread::Result<()>) -> &str {
 
 static PANIC_HOOK_SERIAL: AtomicBool = AtomicBool::new(false);
 
+#[must_use = "the guard must live until the test finishes"]
 struct PanicHookGuard;
 
 impl Drop for PanicHookGuard {
