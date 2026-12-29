@@ -654,7 +654,7 @@ fn raised_assertions_keep_their_payload_shape() {
     }));
     let msg = panic_message(&outcome);
     // The wrapper's own wording is version-dependent — stable prints
-    // "assertion `left == right` failed" and 1.65 prints
+    // "assertion `left == right` failed" and the MSRV toolchain prints
     // "assertion failed: `(left == right)`" with backticked values — so pin
     // the two properties that hold under both: the wrapper is present at all
     // (a bare-message payload would mean the count path regressed to
