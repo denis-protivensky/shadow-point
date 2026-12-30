@@ -15,6 +15,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 [0.2.0]: https://github.com/denis-protivensky/shadow-point/compare/v0.1.0...v0.2.0
 [0.1.0]: https://github.com/denis-protivensky/shadow-point/releases/tag/v0.1.0
 
+## [Unreleased]
+
+### Changed
+
+- Lower the MSRV from Rust 1.65 to Rust 1.61. Macro-generated code now uses
+  ordinary `match` expressions instead of `let ... else`, and the
+  panic-hook test serialization no longer requires `Mutex::new` to be a
+  const fn. There are no public API or runtime behavior changes. The
+  repository lockfile keeps `tokio` at 1.21.2 for all-features tests on 1.61.
+
 ## [0.5.0] - 2026-12-02
 
 Breaking release. `define_sp!` now generates a module, and each firing
